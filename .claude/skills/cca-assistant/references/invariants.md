@@ -33,7 +33,8 @@ Read the relevant invariant here before changing any branch it governs.
         update_values: ...
     - variables:
         run_result: "..."  # then fall through: the shared epilogue after the
-                           # dispatch choose ALWAYS writes the helper (#717)
+                           # dispatch choose writes the helper for every leaf
+                           # that set update_values (#717)
 ```
 
 **Why:** When the position check is in the branch conditions, the branch is not selected if the cover is already at the target position. This causes the logic to fall through to the next branch (e.g. shading), breaking the priority cascade.
@@ -42,20 +43,32 @@ Read the relevant invariant here before changing any branch it governs.
 
 ### ⚠️ Invariant 2: Always update the helper
 
-Every dispatch leaf **falls through** to the single `*apply_transition` epilogue
-right after the dispatch `choose:` — even when no cover drive occurs (its helper
-write is unconditional). This is the only way to correctly persist the `res`
-status (and other fields). A leaf therefore never ends in `stop:` once it has
-produced `update_values` / `drive_plan`: that stop would discard the transition
-(pinned by `TestSingleTransitionEpilogue`). The former per-leaf stop message
-lives on as the `run_result` variable (the trace tools read it from
-`changed_variables`); the only `stop:` steps left inside the dispatch are the
-three exits that deliberately leave the helper untouched. Never call
-`*helper_update` or `*drive_with_actions` directly from a branch, and never
-alias `*apply_transition` inside a leaf again: every alias is a full copy of the
-anchor body in the tree HA validates at reload, and 56 copies cost seconds per
-automation on small hardware (#717). The recovery gate (pre-dispatch, ends in
-`stop:`) keeps the only other expansion.
+Every dispatch leaf sets `update_values` — `{}` for a pure sync — and **falls
+through** to the single `*apply_transition` epilogue, the last top-level step.
+The epilogue is gated on `update_values is defined`, and inside it the helper
+write is unconditional: even when no cover drive occurs. This is the only way to
+correctly persist the `res` status (and other fields). Consequences:
+
+- A leaf never ends in `stop:` once it has produced `update_values` /
+  `drive_plan`: that stop would discard the transition. The former per-leaf
+  stop message lives on as the `run_result` variable (the trace tools read it
+  from `changed_variables`); the only `stop:` steps left inside the dispatch
+  are the three exits that never had a transition.
+- A leaf that forgets `update_values` is silently dropped — no write, no drive.
+  `TestSingleTransitionEpilogue::test_only_the_declared_branches_can_end_without_a_transition`
+  names every branch that can fall out of the dispatch without one; the four
+  handlers listed there have a path that matches nothing and has always been
+  silent.
+- Nothing before the dispatch may leave `update_values` defined in a run that
+  continues (the helper repair does not set it; `*helper_update` defaults it).
+- Never call `*helper_update` or `*drive_with_actions` directly from a branch,
+  and never alias `*apply_transition` inside a leaf again: every alias is a
+  full copy of the anchor body in the tree HA validates at reload, and 58
+  copies cost about three seconds per automation on small hardware (#717). The
+  recovery gate (pre-dispatch, ends in `stop:`) keeps the only other expansion.
+
+Details and the reasoning behind the gate: architecture.md, *The transition
+epilogue*.
 
 ### ⚠️ Invariant 3: Realtime sensor vs. helper state
 
@@ -159,7 +172,7 @@ midnight reset, and recovery of an expired override) remain explicit updates.
 - A force/manual enable, disable, detection or release must **not** clear these
   keys merely as hygiene. Pending is autonomous background state and survives
   actuation blockers.
-- **Every execution path must be terminal** (Bug Pattern AK): any path reachable from `t_shading_start_execution` / `t_shading_end_execution` must end in a helper write that either re-arms (`pnd` + new `ts.due`) or clears (`pnd: 'non'`, `ts.due/arm: 0`). The execution templates compare `now() >= ts.due`; once due is in the past they stay true forever and never re-fire — a path that stops without a helper write leaves the pending armed until the midnight reset. Drive chooses inside the execution handlers therefore need a default, and an `if:` that produces a transition needs an else that produces one too — and no path may `stop:` after producing `update_values`, because the write happens in the shared epilogue after the dispatch choose (#717).
+- **Every execution path must be terminal** (Bug Pattern AK): any path reachable from `t_shading_start_execution` / `t_shading_end_execution` must end in a helper write that either re-arms (`pnd` + new `ts.due`) or clears (`pnd: 'non'`, `ts.due/arm: 0`). The execution templates compare `now() >= ts.due`; once due is in the past they stay true forever and never re-fire — a path that stops without a helper write leaves the pending armed until the midnight reset. Drive chooses inside the execution handlers therefore need a default, and an `if:` that produces a transition needs an else that produces one too. Since #717 the write happens in the shared epilogue after the dispatch choose, which runs only when `update_values` is defined: a path that `stop:`s after producing `update_values`, or one that falls out of the handler without ever setting it, leaves the pending armed in exactly the same way.
 - **Contact handler branches must NOT reset `pnd`/`ts.due`/`ts.arm`.** Window open/close events are orthogonal to shading pending state. Omit these keys from `update_values` so `helper_update` preserves the existing values (#484).
 
 **t / d (write and drive timestamps, both top-level):**

@@ -4292,7 +4292,7 @@ triggers:
   # blueprint inputs is a reload of the edited automation). The reload event fires once
   # per reload, after the new entities are attached, and reaches EVERY automation - the
   # recovery gate claims the run only while automation_resumed (or a sibling claim) holds;
-  # an unclaimed run is stopped silently before the dispatch.
+  # an unclaimed one is dropped by the global trigger gate.
   - trigger: event
     event_type: automation_reloaded
     id: "t_automation_reloaded"
@@ -4380,6 +4380,9 @@ conditions:
       {{ last_window_closed or not contact_missing or
          trigger.id | default('') in ['t_contact_opened_changed', 't_contact_tilted_changed',
                                       't_manual_position', 't_manual_tilt'] }}
+  # Trigger gate. Last arm: HA fires automation_reloaded at EVERY automation on every save
+  # of ANY automation. Only a run the recovery gate claims may pass (same claim terms) - or
+  # one whose helper is not a current v6 status yet, so the init/migration still runs.
   - condition: template
     value_template: >-
       {% if trigger.id is match('^t_shading_start_pending_([1-6]|8)$') %}
@@ -4389,6 +4392,10 @@ conditions:
         {{ not is_shaded or is_end_pending }}
       {% elif trigger.id is match('^t_shading_end_pending_[1-8]$') %}
         {{ cover_status_helper != [] and states(cover_status_helper) not in invalid_states and states(cover_status_helper) | regex_search('"shd"\s*:\s*1\s*[,}]') }}
+      {% elif trigger.id == 't_automation_reloaded' %}
+        {% set helper = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
+        {% set helper_current = helper not in invalid_states and helper | regex_search('"v"\s*:\s*6\s*[,}]') %}
+        {{ not helper_current or manual_reset_event or automation_resumed or instance_activated or midnight_reset_missed }}
       {% else %}
         true
       {% endif %}
@@ -4982,8 +4989,9 @@ actions:
   - if:
       - "{{ helper_repair != 'non' }}"
     then:
+      # No update_values here: it stays undefined until a dispatch leaf produces a
+      # transition (the epilogue keys off it); helper_update defaults it to {}.
       - variables:
-          update_values: {}
           log_extra: "helper repair: {{ helper_repair }}"
       - *helper_update
       - variables:
@@ -6536,9 +6544,9 @@ actions:
                 default: !input auto_override_reset_action
           - stop: "Recovery executed (state: {{ recovered_state }}, pending: {{ new_pending }})"
 
-  # The reload event reaches every automation, not just the one that was saved. A run
-  # the recovery gate did not claim has nothing to catch up - the helper is current -
-  # and none of the dispatch branches know its trigger id, so it ends here.
+  # The global trigger gate drops an unclaimed reload event while the helper is current.
+  # What still arrives here is the run that had to initialise or migrate the helper first:
+  # it has nothing to catch up and no dispatch branch knows its trigger id, so it ends here.
   - alias: "Reload event without a resume - nothing to catch up"
     if:
       - "{{ trigger.id is defined and trigger.id == 't_automation_reloaded' }}"
@@ -9024,29 +9032,28 @@ actions:
       - stop: "No operational branch matched (Opening, Closing, Shading, etc. conditions not met for current trigger)"
 
   # ════════════════════════════════════════════════════════════════════════════
-  # Transition epilogue - the one and only expansion of *apply_transition
+  # Transition epilogue - the single expansion of *apply_transition for the dispatch
   # ════════════════════════════════════════════════════════════════════════════
-  # Every dispatch leaf computes update_values / drive_plan (optionally log_user,
-  # log_extra, run_result, post_action) and falls through to this epilogue; a
-  # leaf that stop:s above leaves the helper untouched by design. Script
-  # variables are global since HA 2025.4 (min_version), so the leaf's reducer
-  # output is visible here. One expansion instead of one per leaf keeps the
-  # action tree HA validates at reload small (#717).
-  - *apply_transition
-  - alias: "Run the user's action after a manual change or an override reset"
-    if: "{{ post_action | default('') in ['manual', 'override_reset'] }}"
+  # A leaf that produced a transition (update_values) falls through to here. A run
+  # without one - a dispatch path that matched nothing - leaves the helper untouched.
+  - alias: "Transition epilogue: apply what the branch decided"
+    if: "{{ update_values is defined }}"
     then:
-      - choose:
-          - alias: "Post action: the user's manual action"
-            conditions: "{{ post_action | default('') == 'manual' }}"
-            sequence:
-              - choose: []
-                default: !input auto_manual_action
-          - alias: "Post action: the user's override reset action"
-            conditions: "{{ post_action | default('') == 'override_reset' }}"
-            sequence:
-              - choose: []
-                default: !input auto_override_reset_action
+      - *apply_transition
+      - alias: "Run the user's action after a manual change or an override reset"
+        if: "{{ post_action | default('') in ['manual', 'override_reset'] }}"
+        then:
+          - choose:
+              - alias: "Post action: the user's manual action"
+                conditions: "{{ post_action | default('') == 'manual' }}"
+                sequence:
+                  - choose: []
+                    default: !input auto_manual_action
+              - alias: "Post action: the user's override reset action"
+                conditions: "{{ post_action | default('') == 'override_reset' }}"
+                sequence:
+                  - choose: []
+                    default: !input auto_override_reset_action
 
 trace:
   stored_traces: !input trace_count

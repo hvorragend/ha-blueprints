@@ -439,3 +439,36 @@ the end side: in-memory timer (restart/reload/save discards it), no trace for an
 
 Pinned by `tests/test_shading_start_wait_in_trigger.py`; the end-side file pins that the other start
 triggers stay without `for:`.
+
+### The transition epilogue is gated — the silent paths stay silent (#717, CCA 2026.11.28)
+
+**The decision.** The shared `*apply_transition` epilogue after the dispatch `choose:` runs only
+when `update_values` is defined. Four handlers have a path on which nothing inside matched —
+shading start, shading end, the contact handler, the force handler's unknown-kind guard. They set
+no `update_values`, skip the epilogue and write nothing. That looks like a hole in Invariant 2
+("always update the helper") and invites making the persist unconditional. Do not.
+
+**Why.** The first version of the epilogue (the October branch for #717) was unconditional: every
+run that fell out of the dispatch wrote the helper with an empty `update_values` — only the `t`
+stamp changed, plus one automation-logbook line with `update={}`. `t` is not cosmetic:
+
+- `stale_day` compares it with today's date, and `midnight_reset_missed`, the `ts.opn` / `ts.cls`
+  zeroing and `recovered_shade` hang off `stale_day`. A write on a silent path moves a later
+  recovery from "the helper is from yesterday" to "the helper is from today".
+- `automation_resumed` and `instance_activated` compare it with a `last_changed`.
+
+Run in a real Home Assistant against the per-leaf structure, the unconditional epilogue produced a
+different helper/logbook transcript in 5 of 9 simulated households (contact changes that match no
+sub-branch are everyday events). With the gate, the port to 2026.11.28 was compared against
+2026.10.23 on 91 households (60 random, 30 shading stress, one scripted day; 8,769 runs, 47 distinct
+result lines): every cover call, helper write, logbook line and run result identical. The same
+households with every reload turned into a save of the simulated instance itself (124 reload
+events that end in a recovery run) behaved identically as well. Two of their runs were stopped by
+the save while they waited in the drive delay; those two traces differ, because the leaf sets
+`run_result` before the transition is applied (architecture.md, "The transition epilogue").
+
+**What keeps it honest.** "A leaf forgot `update_values`" and "a silent path" look the same to the
+gate, so the set of branches that can fall out of the dispatch without a transition is pinned by
+name (`TestSingleTransitionEpilogue::test_only_the_declared_branches_can_end_without_a_transition`).
+A new handler that legitimately needs a silent path has to be added there on purpose; a new leaf
+that needs a write sets `update_values: {}`.
