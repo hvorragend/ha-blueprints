@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.10.06
+    **Version**: 2026.11.28
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -2745,7 +2745,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.10.06"
+  version: "2026.11.28"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -3333,20 +3333,6 @@ variables:
     {{ helper_state_manual and trigger is defined and
        trigger.id | default('') in ['t_reset_fixedtime', 't_reset_timeout', 't_reset_position'] }}
 
-  # CATCH UP - Is this run allowed to replay what was missed (re-derive the base state, arm a
-  # shading pending, drive)? Everything else the recovery gate does is hygiene and runs anyway.
-  # An activation or an explicit Manual reset reconciles regardless of the opt-in. The
-  # activation asymmetry is deliberate: the trigger (a real off -> on flank, impossible on a
-  # restart) is exempt from is_restart_run, the timestamp proxy (which reads true on every
-  # restart) is not. A manual reset additionally requires override_expired: a manual change
-  # inside the reset's own tolerance window has not actually expired yet, so it must not
-  # trigger a catch-up (hygiene-only sync still runs below).
-  recovery_catch_up: >-
-    {{ (manual_reset_event and override_expired) or
-       recovery_mode == 'always' or
-       (trigger is defined and trigger.id | default('') == 't_instance_activated') or
-       ((recovery_mode == 'outage' or instance_activated) and not is_restart_run) }}
-
   # STALE DAY - Was the helper last written on an earlier day?
   # The 23:55 midnight reset clears shd/pnd every night. If the automation was off, that
   # reset never ran, so a shading from days ago would still read as active.
@@ -3371,6 +3357,22 @@ variables:
            )
          )
        ) }}
+
+  # CATCH UP - Is this run allowed to replay what was missed (re-derive the base state, arm a
+  # shading pending, drive)? Everything else the recovery gate does is hygiene and runs anyway.
+  # An activation or an explicit Manual reset reconciles regardless of the opt-in. The
+  # activation asymmetry is deliberate: the trigger (a real off -> on flank, impossible on a
+  # restart) is exempt from is_restart_run, the timestamp proxy (which reads true on every
+  # restart) is not. A manual reset additionally requires override_expired: a manual change
+  # inside the reset's own tolerance window has not actually expired yet, so it must not
+  # trigger a catch-up (hygiene-only sync still runs below).
+  # Declared after override_expired: HA renders variables top to bottom, a forward
+  # reference is undefined (falsy) at render time (Bug Pattern BC, #727).
+  recovery_catch_up: >-
+    {{ (manual_reset_event and override_expired) or
+       recovery_mode == 'always' or
+       (trigger is defined and trigger.id | default('') == 't_instance_activated') or
+       ((recovery_mode == 'outage' or instance_activated) and not is_restart_run) }}
 
   # SHADED STATUS - Is cover currently shaded (not pending)?
   # True when shade == 1 AND no pending start armed
@@ -4144,13 +4146,9 @@ triggers:
     for: *recovery_settle
     enabled: "{{ is_recovery_enabled and is_shading_enabled and shading_forecast_sensor != [] }}"
 
-  - trigger: state
-    entity_id: !input shading_custom_sensor
-    from: *invalid_recovery_states
-    not_to: *invalid_recovery_states
-    id: "t_recovery"
-    for: *recovery_settle
-    enabled: "{{ is_recovery_enabled and is_shading_enabled and shading_custom_sensor != [] }}"
+  # The pure shading-condition sensors (shading brightness, temperatures, forecast
+  # temperature, custom condition sensor) have no t_recovery: they never block a
+  # run, and their own start/end triggers fire on the return edge (#713)
 
   - trigger: state
     entity_id: !input calendar_entity
@@ -4408,7 +4406,7 @@ actions:
           - condition: template
             value_template: "{{ not prevent_flags.default_cover_actions }}"
           - condition: template
-            value_template: "{{ not (target_position | default(101) >= current_position | default(101) - position_tolerance | default(0) and target_position | default(101) <= current_position | default(101) + position_tolerance | default(0)) }}"
+            value_template: "{{ cover_in_motion | default(false) or not (target_position | default(101) >= current_position | default(101) - position_tolerance | default(0) and target_position | default(101) <= current_position | default(101) + position_tolerance | default(0)) }}"
           - condition: template
             value_template: "{{ 0 <= target_position | default(101) | int <= 100 }}"
           # A preliminary tilt alignment may have waited since the grouped
@@ -4575,7 +4573,7 @@ actions:
                 {{ is_tilt_before_position_mode | default(false) and
                    is_cover_tilt_enabled_and_possible | default(false) and
                    not prevent_flags.default_cover_actions }}
-              - "{{ not (target_position | default(101) >= current_position | default(101) - position_tolerance | default(0) and target_position | default(101) <= current_position | default(101) + position_tolerance | default(0)) }}"
+              - "{{ cover_in_motion | default(false) or not (target_position | default(101) >= current_position | default(101) - position_tolerance | default(0) and target_position | default(101) <= current_position | default(101) + position_tolerance | default(0)) }}"
             then:
               # The outer if proves this stage will issue an alignment command
               # for the configured tilt-capable cover(s). Later stages re-check
@@ -4785,6 +4783,26 @@ actions:
         alias: "Apply transition: delay, drive, cover logbook, persist"
         sequence:
           - variables:
+              # Live re-read of the cover position for the actuation layer. A
+              # run that executes after another one moved the cover must not
+              # project its drive from the trigger-time snapshot, and a cover
+              # that is still travelling reports a position nothing can be
+              # decided on - it counts as away from every target (Bug Pattern
+              # BD / #726). Branch conditions keep the snapshot. The position
+              # templates mirror the top-level ones.
+              cover_in_motion: "{{ states(blind) in ['opening', 'closing'] }}"
+              current_position: >-
+                {% set source = position_source %}
+                {% if source == 'current_position_attr' %}
+                  {{ state_attr(blind, 'current_position') | int(default=101) }}
+                {% elif source == 'position_attr' %}
+                  {{ state_attr(blind, 'position') | int(default=101) }}
+                {% elif source == 'custom_sensor' and custom_position_sensor != [] %}
+                  {{ states(custom_position_sensor) | int(default=101) }}
+                {% else %}
+                  {{ 101 }}
+                {% endif %}
+              current_tilt_position: "{{ state_attr(blind, 'current_tilt_position') | int(default=101) }}"
               target_position: "{{ (drive_plan | default({})).target | default(101) | int }}"
               target_tilt_position: "{{ (drive_plan | default({})).target_tilt | default(101) | int }}"
               tilt_first: "{{ (drive_plan | default({})).tilt_first | default(false) }}"
@@ -4797,7 +4815,8 @@ actions:
                 {%- set position_relevant = move != 'tilt' and target != 101 -%}
                 {%- set tilt_relevant = is_cover_tilt_enabled_and_possible and target_tilt != 101 -%}
                 {%- set position_required = position_relevant and
-                      (target - current_position) | abs > position_tolerance | int -%}
+                      (cover_in_motion | default(false) or
+                       (target - current_position) | abs > position_tolerance | int) -%}
                 {%- set tilt_required = tilt_relevant and
                       (target_tilt - current_tilt_position) | abs > tilt_position_tolerance | int -%}
                 {{ plan.run | default(false) and
@@ -4812,11 +4831,24 @@ actions:
               # Re-read the two ownership blockers after the delay. A queued
               # run may have lost the cover or been paused since it planned the
               # drive; in that case neither user actions nor cover services run.
+              # A force entity that flipped during the delay has its own run
+              # queued behind this one, which owns the new target - the stale
+              # plan must not drive first (Bug Pattern BD / #726). An unreadable
+              # force entity counts as unchanged (a dropout is not a switch-off).
               - if:
                   - >-
                     {{ not (force_pause != [] and states(force_pause) in ['on', 'true']) and
                        (instance_active == [] or states[instance_active] is none or
                         states(instance_active) in instance_active_on_states) }}
+                  - >-
+                    {{ (auto_up_force == [] or states(auto_up_force) in invalid_states or
+                        (states(auto_up_force) in ['on', 'true']) == is_forced_open) and
+                       (auto_down_force == [] or states(auto_down_force) in invalid_states or
+                        (states(auto_down_force) in ['on', 'true']) == is_forced_close) and
+                       (auto_shading_start_force == [] or states(auto_shading_start_force) in invalid_states or
+                        (states(auto_shading_start_force) in ['on', 'true']) == is_forced_shade) and
+                       (auto_ventilate_force == [] or states(auto_ventilate_force) in invalid_states or
+                        (states(auto_ventilate_force) in ['on', 'true']) == is_forced_vent) }}
                 then:
                   - choose:
                       - conditions: "{{ (drive_plan | default({})).move | default('full') == 'tilt' }}"
@@ -4832,7 +4864,8 @@ actions:
               {%- set tilt_relevant = is_cover_tilt_enabled_and_possible and target_tilt != 101 -%}
               {%- set at_position = target == 101 or (target - current_position) | abs <= position_tolerance | int -%}
               {%- set at_tilt = (not tilt_relevant) or (current_tilt_position - target_tilt) | abs <= tilt_position_tolerance | int -%}
-              {%- set nothing_would_move = (target != 101 or tilt_relevant) and at_position and at_tilt -%}
+              {%- set nothing_would_move = (target != 101 or tilt_relevant) and at_position and at_tilt
+                                           and not cover_in_motion | default(false) -%}
               {{ enable_logbook_cover
                  and (log_user is defined or
                       drive_required | default(plan.run | default(false)))
@@ -4854,9 +4887,14 @@ actions:
                                               'shading_end': 'sun shading is over'} -%}
                           {%- set why = log_user | default(fallback.get(drive_action_set | default(''), 'status update')) -%}
                           {%- set force_word = (state_labels | default({})).get(helper_state_force, helper_state_force) -%}
+                          {%- set force_switched = (auto_up_force != [] and states(auto_up_force) not in invalid_states and (states(auto_up_force) in ['on', 'true']) != is_forced_open) or
+                                                   (auto_down_force != [] and states(auto_down_force) not in invalid_states and (states(auto_down_force) in ['on', 'true']) != is_forced_close) or
+                                                   (auto_shading_start_force != [] and states(auto_shading_start_force) not in invalid_states and (states(auto_shading_start_force) in ['on', 'true']) != is_forced_shade) or
+                                                   (auto_ventilate_force != [] and states(auto_ventilate_force) not in invalid_states and (states(auto_ventilate_force) in ['on', 'true']) != is_forced_vent) -%}
                           {%- set blocked = ' [force pause]' if is_paused
                                             else ' [manual override]' if helper_state_manual
                                             else ' [force: ' ~ force_word ~ ']' if helper_state_force != 'non'
+                                            else ' [force switched]' if force_switched
                                             else '' -%}
                           {%- set target = plan.target | default(101) | int -%}
                           {%- set target_tilt = plan.target_tilt | default(101) | int -%}
@@ -5073,6 +5111,23 @@ actions:
       window_opened_now: "{{ contact_window_opened != [] and states(contact_window_opened) in ['true', 'on'] }}"
       window_tilted_now: "{{ contact_window_tilted != [] and states(contact_window_tilted) in ['true', 'on'] }}"
       window_any_now: "{{ window_opened_now or window_tilted_now }}"
+
+      # Ventilation floor on the slat angle (#719). While the window is tilted
+      # (ventilation enabled and allowed, shading not prioritised over it), a
+      # shading angle below the ventilation angle is held at the ventilation
+      # angle. Venetian setups share one cover position for shading and
+      # ventilation, so the floor binds by angle, not by depth - mirrors the
+      # depth floor of the shading-start vent-floor branch (Bug Pattern AE).
+      # Consumed only where the shading angle is applied while VENT is in
+      # charge: the shading start and the tilt-stage re-drive. The window
+      # closed return restores the real stage angle via state_targets.shd.
+      vent_tilt_floor_binds: >-
+        {{ is_ventilation_enabled and not shading_over_ventilation and
+           window_tilted_now and not window_opened_now and
+           force_allows_ventilate and resident_flags.allow_ventilate and
+           is_cover_tilt_enabled_and_possible and
+           shading_tilt_position | int < ventilate_tilt_position | int }}
+      shading_tilt_target: "{{ ventilate_tilt_position | int if vent_tilt_floor_binds else shading_tilt_position | int }}"
 
       # Lockout evaluation per context: a fully open window always locks out,
       # a tilted window only when the matching lockout option is enabled.
@@ -6366,24 +6421,81 @@ actions:
               closing_ownership_hold: >-
                 {{ recovered_state == 'cls' and not closing_target_owned and
                    live_force == 'non' }}
-              # A reset trigger firing while the override has not expired by the
-              # strict rule (manual change inside the reset's own tolerance window)
-              # runs hygiene-only: man stays set, so the line must not claim a reset.
-              log_user: "{{ ('manual override reset, control returned to automation' if manual_reset_recovery_hold else 'manual override reset, back to: ' ~ state_labels[recovered_state]) if manual_reset_event and override_expired else 'manual override kept, it has not expired yet' if manual_reset_event else ('this automation took charge of the cover' if instance_activated else 'catching up after a restart or an outage') ~ ', target: ' ~ state_labels[recovered_state] }}"
+              # The opening-side mirror (#695, #713): an 'opn' that
+              # only exists as the bas init default or a state-only
+              # schedule sync has no owning automation - no recovery
+              # drive (flip, reposition or opted-in manual reset)
+              # may actuate it. A live force-open keeps its authority.
+              opening_ownership_hold: >-
+                {{ recovered_state == 'opn' and not is_opening_scheduled and
+                   live_force == 'non' }}
+              # The cover logbook verdict. A reset trigger firing while the override
+              # has not expired by the strict rule (manual change inside the reset's
+              # own tolerance window) runs hygiene-only: man stays set, so the line
+              # must not claim a reset.
+              recovery_verdict: >-
+                {%- set target = state_labels[recovered_state] -%}
+                {%- if manual_reset_event and not override_expired -%}
+                  manual override kept, it has not expired yet
+                {%- elif manual_reset_event and manual_reset_recovery_hold -%}
+                  manual override reset, control returned to automation
+                {%- elif manual_reset_event -%}
+                  manual override reset, back to: {{ target }}
+                {%- elif instance_activated -%}
+                  this automation took charge of the cover, target: {{ target }}
+                {%- else -%}
+                  catching up after a restart or an outage, target: {{ target }}
+                {%- endif -%}
+              log_user: "{{ recovery_verdict }}"
+              # Diagnostic dump: run classification, the state transitions,
+              # then one note per hold that withheld the drive (flag, text)
               log_extra: >-
-                {{ 'Manual override reset reconciliation' if manual_reset_event else 'Recovery' }}{{ ' (hygiene only, no catch-up)' if not recovery_catch_up else '' }}{{ ' (instance activated)' if instance_activated else '' }}{{ ' (automation resumed)' if automation_resumed else '' }}{{ ' (restart)' if is_restart_run else '' }}{{ ' (new day)' if stale_day else '' }}{{ ' (missed midnight reset)' if midnight_reset_missed else '' }}:
-                base {{ helper_state_base }}->{{ new_base }}{{ ' (schedule says ' ~ recovered_base ~ ', a live opening/closing gate refused the flip)' if recovery_catch_up and recovered_base != new_base else '' }},
+                {%- set ns = namespace(tags=[], notes=[]) -%}
+                {%- for flag, tag in [
+                      (not recovery_catch_up, 'hygiene only, no catch-up'),
+                      (instance_activated, 'instance activated'),
+                      (automation_resumed, 'automation resumed'),
+                      (is_restart_run, 'restart'),
+                      (stale_day, 'new day'),
+                      (midnight_reset_missed, 'missed midnight reset'),
+                    ] if flag -%}
+                  {%- set ns.tags = ns.tags + [tag] -%}
+                {%- endfor -%}
+                {%- for flag, note in [
+                      (override_expired, 'expired manual override cleared'),
+                      (defer_to_shading, 'opening deferred to shading'),
+                      (defer_to_shading_end, 'shading drive withheld (end pending armed)'),
+                      (caught_up_closing_hold, 'drive withheld (closing hold)'),
+                      (caught_up_opening_hold, 'drive withheld (morning opening disabled)'),
+                      (not transition_manual_allows, 'drive withheld (manual override)'),
+                      (recovery_vent_condition_hold, 'drive withheld (ventilation condition)'),
+                      (recovery_up_condition_hold, 'drive withheld (opening condition)'),
+                      (recovery_down_condition_hold, 'drive withheld (closing condition)'),
+                      (manual_reset_event and not is_manual_reset_recovery_enabled,
+                       'drive withheld (manual reset return-to-target disabled)'),
+                      (opening_ownership_hold, 'drive withheld (no opening automation configured)'),
+                      (closing_ownership_hold, 'drive withheld (no closing automation configured)'),
+                    ] if flag -%}
+                  {%- set ns.notes = ns.notes + [note] -%}
+                {%- endfor -%}
+                {%- set flip_note = ' (schedule says ' ~ recovered_base ~ ', a live opening/closing gate refused the flip)'
+                      if recovery_catch_up and recovered_base != new_base else '' -%}
+                {%- set hold_notes = (', ' ~ ns.notes | join(', ')) if ns.notes else '' -%}
+                {{ 'Manual override reset reconciliation' if manual_reset_event else 'Recovery' }}
+                {%- for tag in ns.tags %} ({{ tag }}){% endfor %}:
+                base {{ helper_state_base }}->{{ new_base }}{{ flip_note }},
                 frc {{ helper_state_force }}->{{ live_force }},
                 shd {{ 1 if helper_state_shade else 0 }}->{{ 1 if recovered_shade else 0 }},
                 pnd {{ helper_state_pending }}->{{ new_pending }}{{ ' (stale cleared)' if pending_is_stale else '' }},
-                state {{ recovered_state }}, target {{ target_position }}{{ ', expired manual override cleared' if override_expired else '' }}{{ ', opening deferred to shading' if defer_to_shading else '' }}{{ ', shading drive withheld (end pending armed)' if defer_to_shading_end else '' }}{{ ', drive withheld (closing hold)' if caught_up_closing_hold else '' }}{{ ', drive withheld (morning opening disabled)' if caught_up_opening_hold else '' }}{{ ', drive withheld (manual override)' if not transition_manual_allows else '' }}{{ ', drive withheld (ventilation condition)' if recovery_vent_condition_hold else '' }}{{ ', drive withheld (opening condition)' if recovery_up_condition_hold else '' }}{{ ', drive withheld (closing condition)' if recovery_down_condition_hold else '' }}{{ ', drive withheld (manual reset return-to-target disabled)' if manual_reset_event and not is_manual_reset_recovery_enabled else '' }}{{ ', drive withheld (no opening automation configured)' if manual_reset_event and is_manual_reset_recovery_enabled and recovered_state == 'opn' and not is_opening_scheduled else '' }}{{ ', drive withheld (no closing automation configured)' if closing_ownership_hold else '' }}
+                state {{ recovered_state }}, target {{ target_position }}{{ hold_notes }}
           - variables:
               # THE catch-up gate. Everything above is hygiene (it only prevents a wrong
               # movement); driving the cover is the only part that causes one
               will_drive: >-
                 {{ recovery_catch_up and not is_paused and recovery_allowed and
                    not caught_up_closing_hold and not caught_up_opening_hold and
-                   not closing_ownership_hold and transition_manual_allows and
+                   not closing_ownership_hold and not opening_ownership_hold and
+                   transition_manual_allows and
                    not recovery_vent_condition_hold and not recovery_up_condition_hold and
                    not recovery_down_condition_hold and not manual_reset_recovery_hold }}
           - variables:
@@ -7028,12 +7140,13 @@ actions:
                                       will_drive: >-
                                         {{ not is_paused and manual_allows_event.shd and
                                            force_allows_shade }}
-                                      log_user: "sun shading started"
+                                      log_user: "{{ 'sun shading started, the tilted window keeps the slats at the ventilation angle' if vent_tilt_floor_binds else 'sun shading started' }}"
                                       drive_plan:
                                         run: "{{ will_drive }}"
                                         action_set: "shading_start"
                                         target: "{{ effective_shading_position | int }}"
-                                        target_tilt: "{{ shading_tilt_position | int }}"
+                                        # Slat angle floored at the ventilation angle while tilted (#719)
+                                        target_tilt: "{{ shading_tilt_target | int }}"
                                         delay_s: "{{ drive_delay_standard }}"
                                       update_values:
                                         # Activate shading
@@ -7196,18 +7309,21 @@ actions:
           - condition: !input auto_shading_tilt_condition
         sequence:
           - variables:
+              # A tilted window blocks the stage re-drive unless shading is
+              # prioritised - or the new stage angle drops below the
+              # ventilation angle: then the slats move to the floor (#719)
               will_drive: >-
                 {{ not is_paused and manual_allows_event.shd and force_allows_shade and
                    resident_flags.allow_shade and
                    not (is_ventilation_enabled and window_opened_now) and
-                   (not (is_ventilation_enabled and window_tilted_now) or shading_over_ventilation) and
+                   (not (is_ventilation_enabled and window_tilted_now) or shading_over_ventilation or vent_tilt_floor_binds) and
                    cover_status_helper != [] and
                    states(cover_status_helper) | regex_search('"shd"\s*:\s*1\s*[,}]') }}
-              log_user: "sun shading: slat angle re-checked"
+              log_user: "{{ 'sun shading: slat angle re-checked, the tilted window keeps the slats at the ventilation angle' if vent_tilt_floor_binds else 'sun shading: slat angle re-checked' }}"
               drive_plan:
                 run: "{{ will_drive }}"
                 move: "tilt"
-                target_tilt: "{{ shading_tilt_position | int }}"
+                target_tilt: "{{ shading_tilt_target | int }}"
                 tilt_first: "{{ is_cover_tilt_reposition_enabled | bool }}" # tilt the cover to close position before
               update_values: {}
           - variables:
@@ -7502,9 +7618,12 @@ actions:
                                (shading_end_state == 'lock' or manual_allows_event.shd) and
                                (shading_end_state != 'cls' or closing_target_owned or
                                 helper_state_force == 'cls') }}
-                          log_user: "{{ 'sun shading is over, back to: ' ~ state_labels[shading_end_state] if will_drive else 'sun shading is over, but the cover stays where it is' }}"
+                          # The user's additional opening/closing/ventilation condition
+                          # is the one suppressor the central bracket cannot name (#716)
+                          shading_end_condition_word: "{{ 'opening' if shading_end_state == 'opn' else 'closing' if shading_end_state == 'cls' else 'ventilation' }}"
+                          log_user: "{{ 'sun shading is over, back to: ' ~ state_labels[shading_end_state] if will_drive else 'sun shading is over, but the additional ' ~ shading_end_condition_word ~ ' condition holds the cover' if not shading_end_target_condition_ok else 'sun shading is over, but the cover stays where it is' }}"
                           log_extra: >-
-                            shading end; target={{ shading_end_state }}{{ '; opening_after_shading_end prevented' if prevent_flags.opening_after_shading_end else '' }}
+                            shading end; target={{ shading_end_state }}{{ '; opening_after_shading_end prevented' if prevent_flags.opening_after_shading_end else '' }}{{ '; drive withheld (' ~ shading_end_condition_word ~ ' condition)' if not shading_end_target_condition_ok else '' }}
                           drive_plan: >-
                             {{ dict(state_targets[shading_end_state], run=will_drive,
                                     action_set='shading_end',

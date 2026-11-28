@@ -1,4 +1,4 @@
-# CCA Known Bug Patterns (A–AU, with cause and fix)
+# CCA Known Bug Patterns (A–BD, with cause and fix)
 
 The regression catalog. Most patterns are pinned by tests, but the *rules*
 derived from them apply to new code. Read the matching pattern before changing
@@ -482,7 +482,7 @@ The interval `(flip_from, flip_to + 60]` — previous on/off flip to current fli
 
 **Fix:** New branch "Shading start - hold ventilation floor (window tilted)" placed **before** "Start Shading" in the execution `choose`. It fires when the window is tilted (and not opened — Invariant 5), ventilation is enabled and force/resident-allowed, shading is resident-allowed, and `position_comparisons.shading_below_ventilate` holds. It drives to `ventilate_position` / `ventilate_tilt_position`, sets `shd: 1`, `win: 'tlt'`, clears pending (`pnd: 'non'`, `ts.due: 0`, `ts.arm: 0`), and sets `man: 0` only when it actually drives (`not in_ventilate_position`, Invariant 7). When the window later closes, the contact handler's "Window closed - Return to shading" lowers the cover to the real shading position.
 
-**Scope:** Only the common case `shading_position` below `ventilate_position` is floored (`position_comparisons.shading_below_ventilate`). When `shading_position` is at/above `ventilate_position` the floor does not bind and "Start Shading" drives to the shading position as before. The `lockout_tilted_shading_start` option still takes precedence (treats a tilted window like a fully-open one → cover stays open during shading). The latent `effective_state == 'vnt'` divergence for the rare `shading_position` *above* `ventilate_position` config is intentionally left untouched (out of scope, not the reported case).
+**Scope:** Only the common case `shading_position` below `ventilate_position` is floored (`position_comparisons.shading_below_ventilate`). When `shading_position` is at/above `ventilate_position` the floor does not bind and "Start Shading" drives to the shading position as before — on tilt covers with the **slat angle** floored at `ventilate_tilt_position` since #719 (Bug Pattern BB: `shading_tilt_target`). The `lockout_tilted_shading_start` option still takes precedence (treats a tilted window like a fully-open one → cover stays open during shading). The latent `effective_state == 'vnt'` divergence for the rare `shading_position` *above* `ventilate_position` config is intentionally left untouched (out of scope, not the reported case).
 
 ---
 
@@ -1197,5 +1197,222 @@ gate — auditing only the sites the original issue mentioned leaves the mirror 
 recur one by one. When adding such a gate, list every consumer of the target value and
 classify each as schedule-owned (gate) or displacer-owned (leave). Tests:
 `TestOpeningOwnershipGates` in `tests/test_blueprint_logic.py`.
+
+**Follow-up (BB, #713):** the recovery reducer itself was the fourth consumer — its
+ownership gates covered the flip and the reset, not the plain re-position to an unchanged
+`bas == 'opn'`. `opening_ownership_hold` now guards every recovery drive.
+
+---
+
+### Bug Pattern BB: A condition-only shading sensor's nightly `unavailable → off` runs an outage catch-up every sunrise (Issue #713)
+
+**Symptom:** A 🧩 Custom Condition Sensor built on PV production is `unavailable` all
+night and reports `off` once production starts. Every morning, ~30 s after that change,
+the covers that are still closed from the evening open — no sun shading was active, and
+the configured end waiting time plays no part. Several instances sharing the sensor move
+at once. (No trace was available; the report gave the sensor, the timing and the
+movement.)
+
+**Cause (two halves):**
+
+1. The custom condition sensor carried a `t_recovery` trigger like the other condition-only
+   sources ("every entity CCA reads gets one"). But it is a *pure shading-condition* source:
+   it never blocks a run, so nothing was swallowed while it was unavailable — and both of
+   its own triggers (`t_shading_start_pending_8`, `t_shading_end_pending_8`) carry the
+   `not in invalid_states` guard, so the return edge itself re-evaluates the shading (the
+   end edge after `for: shading_waitingtime_end`, #696, and behind the global `shd == 1`
+   gate). The recovery run that started 30 s later added only what it always adds:
+   `recovered_base` from the schedule, the flip gates, a drive to `recovered_state`. The
+   sibling shading sensors (shading brightness, temperature 1/2, forecast-temperature
+   sensor) never had the trigger. A sensor that is `unavailable` *by design* every night
+   turns "an outage ended" into a daily event — so every live/recovery deviation (the `for:`
+   windows, an opening condition that flipped since the opening time, R1–R5) and every
+   ownerless target in the helper surfaces every morning, on every instance sharing it.
+2. The movement itself was the #553/#695 class through a door #695 did not list: the
+   recovery reducer's own plain re-position. `caught_up_opening_hold` is scoped to a *flip*
+   (`caught_up_opening and not is_up_enabled`), `manual_reset_recovery_hold` to a *reset*; a
+   `t_recovery` reaching an instance with `bas == 'opn'` — the init default of a shading-only
+   instance, or the #673 state-only sync after the opening time with Morning Opening
+   unchecked (the "opens by hand" setup) — and a cover still closed computed
+   `recovered_state == 'opn'` and drove it to the open position.
+   `closing_ownership_hold` had covered exactly this on the closing side since the #673
+   mirror; `test_only_a_caught_up_opening_is_gated` even pinned the re-position as "today's
+   semantics" before BA stated the rule.
+
+**Fix:** (1) No `t_recovery` for the custom condition sensor — the comment in the trigger
+list names the class, recovery.md the reason. Its return now does what every other change
+of the sensor does: `on` fires the start evaluation, `off` runs the end waiting time, and
+nothing else. (2) `opening_ownership_hold` = `recovered_state == 'opn' and not
+is_opening_scheduled and live_force == 'non'` in the shared `recovery_apply` body, consumed
+by `will_drive` and named in `log_extra` — the mirror of `closing_ownership_hold` for every
+recovery drive (flip, re-position, opted-in reset). State progress is untouched: `bas` is
+still written, only the movement is withheld (Invariant 15); a live force-open and the
+overlay targets (`lock`/`vnt`/`shd`/`cls`) keep their own authority.
+
+**Rule:** (1) A `t_recovery` trigger needs a *reason*: the source can block a run (gate
+source), or its outage can strand an event no own trigger replays (calendar, resident,
+workday, the forecast weather end `_4`), or its state is persisted and would otherwise go
+stale (force entities). A sensor whose own triggers already fire on `unavailable → valid`
+gets none — and a condition-only input that users point at arbitrary entities must be
+assumed to be `unavailable` for hours *by design*. (2) BA's rule, third recurrence: list
+EVERY drive consumer of a value that can exist without its owning automation — "the
+recovery reducer has ownership gates" was true for two of its three `'opn'` drive paths.
+
+Tests: `TestRecoveryTriggers::test_a_pure_shading_condition_sensor_has_no_recovery_trigger`,
+`TestRecoveryTriggers::test_the_custom_sensor_re_evaluates_on_its_own_return_edge`,
+`TestOpeningOwnershipHold` (`tests/test_restart_recovery.py`),
+`TestIssue713OwnerlessOpenReposition` (`tests/test_recovery_live_parity.py`),
+`TestOpeningOwnershipGates::test_the_recovery_gate_gates_the_unowned_opn`
+(`tests/test_blueprint_logic.py`).
+
+---
+
+### Bug Pattern BB: The ventilation floor binds by depth only — venetian setups shade below the ventilation angle while the window is tilted (Issue #719)
+
+**Symptom:** Venetian blind: open 100, closed/shading/ventilation all at cover position
+0, told apart by the slat angle only (ventilate tilt 30, shading stages 0/16/24/33 —
+the setup the `tilt_position_tolerance` description documents). Window tilted, sun
+shading starts at stage 2: the slats go to 24, below the ventilation angle, although the
+window is tilted. Same at a stage change: shading started at stage 3 (33), the sun sinks
+to stage 2 — the floor would allow 30, the slats either stayed at 33 or (pre-#397) went to
+24. The reporter's rule: *while the window is tilted, the ventilation angle is the minimum
+for the shading angle; when the window closes, the real shading angle returns.*
+
+**Cause:** Bug Pattern AE implemented "VENT is a floor" by cover **depth** only —
+`position_comparisons.shading_below_ventilate`. When shading and ventilation share a cover
+position the depth floor is `false` by construction, "Start Shading" fired (tilt cover at
+or above the shading depth) and applied `shading_tilt_position` verbatim. Branch 3 (the
+tilt-stage re-drive) was blocked while tilted (#397) — correct against going *below* the
+angle, but it could not bring slats parked *above* the floor down *to* it either.
+
+**Fix:** One action-scope projection, consumed at exactly the two sites that apply the
+shading angle while VENT is in charge:
+
+```yaml
+vent_tilt_floor_binds: is_ventilation_enabled and not shading_over_ventilation and
+                       window_tilted_now and not window_opened_now and
+                       force_allows_ventilate and resident_flags.allow_ventilate and
+                       is_cover_tilt_enabled_and_possible and
+                       shading_tilt_position < ventilate_tilt_position
+shading_tilt_target:   ventilate_tilt_position if vent_tilt_floor_binds else shading_tilt_position
+```
+
+- "Start Shading" drives `target_tilt: shading_tilt_target` — tilted first, then shading
+  starts: slats stop at the ventilation angle, `shd: 1` as before.
+- Branch 3's tilted-window block gains the alternative `or vent_tilt_floor_binds`, with
+  `target_tilt: shading_tilt_target`: while tilted the stage re-drive may move the slats
+  **to** the floor (33 → 30 when the stage drops to 24), never away from it. A stage at or
+  above the floor stays frozen while tilted, exactly as before (#397) — driving to 33 while
+  `effective_state == 'vnt'` would widen the documented AE divergence (the cascade's vnt
+  target carries the ventilation angle; `in_ventilate_position` is exact, #615).
+- `state_targets.shd` keeps the raw stage angle, so the window-closed return
+  (`return_target == 'shd'`) restores the real shading angle; `in_shading_position` is
+  unchanged (the held cover reads as `vnt`, consistent with the cascade).
+
+**Unchanged by design:** `shading_over_ventilation` keeps letting the shading angle win
+(the floor flag carries `not shading_over_ventilation`, like the AE branch); a fully open
+window is LOCKOUT (Invariant 5); the AE depth floor still handles a shading depth below the
+ventilation depth; branch 3b (alternate depth) stays blocked while tilted; the contact
+handler's tilt event still moves a shaded cover to the ventilation angle (that *is* the
+ventilation position the user configured — the AE semantics "floor, not target" apply to
+the shading angle, not to the ventilation event).
+
+**Rule:** "VENT is a floor" has two axes on tilt covers — depth **and** slat angle. A
+floor check that compares positions only is dead on every setup whose states differ by
+angle alone (the venetian case the tilt-tolerance input exists for). When adding a
+position-relation gate, ask what the same relation means on the tilt axis. Tests:
+`tests/test_vent_tilt_floor.py`.
+
+---
+
+### Bug Pattern BC: A top-level variable read a sibling declared further down — the manual-reset catch-up was dead for two months (Issue #727)
+
+**Symptom:** HA logs `Template variable warning: 'override_expired' is undefined when
+rendering '{{ (manual_reset_event and override_expired) or …'` on every live Manual
+Override reset (`t_reset_fixedtime` / `t_reset_timeout` / `t_reset_position`). Less
+visible but worse: since CCA 2026.08.23 every such reset ran **hygiene-only** — `man`
+was cleared (that hangs off `override_expired` directly, inside the action scope where
+it *is* defined), but the base was never re-derived through the recovery reducer (the
+exact Bug Pattern AU shape the `manual_reset_event` term exists to prevent) and the
+opted-in `auto_recover_after_manual_reset` drive never happened. The trace dump said so
+all along: `Manual override reset reconciliation (hygiene only, no catch-up)`.
+
+**Cause:** HA renders a `variables:` mapping **top to bottom**, each template seeing only
+the names rendered before it (plus the trigger variables and the trigger context). 637ee67
+added `and override_expired` to `recovery_catch_up`, which was declared ~20 lines *above*
+`override_expired`. Jinja's `and` short-circuits, so the warning only appeared when
+`manual_reset_event` was true — and then `override_expired` was undefined, i.e. falsy. No
+test caught it because every per-variable test passes the names it needs explicitly; none
+rendered the block in declaration order.
+
+**Fix:** `recovery_catch_up` is declared after `override_expired` (directly before
+`helper_state_is_shaded`); nothing in between depends on it. Tests
+(`TestPatternBCVariablesAreDeclaredBeforeUse`): a scan of the whole top-level
+`variables:` and `trigger_variables:` mappings for forward references, and a render of
+`recovery_catch_up` with `StrictUndefined` and only its predecessors in scope.
+
+**Rule:** Inside one `variables:` mapping a template may only read names declared **above**
+it. When you add a dependency to an existing variable, check that the dependency is
+declared earlier — if not, move the *consumer* down, never the dependency up (its own
+dependencies are already satisfied where it is). The HA warning is the only runtime
+symptom; a boolean that reads an undefined name simply renders as `False`.
+
+### Bug Pattern BD: The actuation layer trusted a position the cover no longer held — a Force Close fired during the opening travel found "nothing to do" (Issue #726)
+
+**Symptom:** Force Close bound to a rain sensor. Logbook (local time): 08:12:58 sensor
+`dry` (force off), 08:21:55 the scheduled opening starts the travel from 12 %, 08:22:19 the
+sensor turns `wet` — 24 s into the travel — 08:22:25 the cover reports `open`. The
+`t_force_enabled_close` run writes `frc: cls` but moves nothing: helper says "force
+closed", cover stands at 100 % until the user closes it by hand.
+
+**Cause:** `drive_required` compared the plan's target (12) against `current_position`, a
+top-level variable rendered at trigger time — while the cover was still travelling and
+still *reported* the closed position (many motors publish their position only when they
+stop). Target 12 vs. reported 12 → "nothing to do" → no drive, no `d`, state written. The
+`cover_move_action` tolerance guard and the tilt-alignment guard carry the same
+comparison and would have refused the stage as well. Same class as Bug Pattern AQ (act on
+live truth at the actuation point), reaching the drive projection instead of the helper
+merge — and with the twist that even a live read is stale while the cover moves.
+
+A second, narrower gap sat next to it: the post-delay re-check in `apply_transition` only
+re-read the two *ownership* blockers (force pause, instance hand-over — the 2026.07.13 V6
+live-reads decision). A force that flipped during a long random drive delay (up to
+10 min) was invisible to it, so the stale plan drove first and the force's own run, queued
+behind, hit exactly the stale-position case above. Not the reported timeline, but the
+same hole one step earlier.
+
+**Fix:** All in the shared `apply_transition` anchor / the stages it calls, so every leaf
+branch gets them:
+
+- The anchor's first `variables:` step sets `cover_in_motion` (`states(blind) in
+  ['opening', 'closing']`) and re-reads `current_position` / `current_tilt_position` live
+  (templates mirror the top-level ones, pinned by a parity test). `drive_required`, the
+  `cover_move_action` tolerance guard and the tilt-alignment guard treat a travelling
+  cover as away from every position target (`cover_in_motion | default(false) or …`,
+  Invariant 14 guard); the cover logbook's "nothing would move" check follows. Tilt-only
+  plans are unaffected. Branch *conditions* (dispatch layer) keep the trigger-time
+  snapshot — `in_open_position` & co. are unchanged.
+- A second condition next to the post-delay pause/hand-over gate compares the four force
+  entities live against the planning snapshot (`(states(x) in ['on','true']) ==
+  is_forced_*`, AF-guarded on `x != []`). Any change withholds the drive — the force's own
+  run owns the new target; the delayed run still persists its state transition (Invariant
+  15, same shape as a pause). An unreadable live state counts as unchanged (a dropout is
+  not a switch-off — mirror of `force_helper_unreadable`). The cover logbook line names it:
+  `no movement [force switched] · …`.
+
+**Not changed, deliberately:** a later run driving over CCA's own in-flight movement is
+not "fighting its own drive" (the manual-detection rule of the 2026.07.25 `d` decision) —
+it is a newer decision superseding an older one. A run that wants the same target merely
+re-sends the command.
+
+**Rule:** The dispatch layer may decide on the trigger-time view; the actuation layer must
+not *act* on it. Every quantity that decides whether and what to drive at the actuation
+point — ownership (pause, hand-over), the force picture, the cover's position — is read
+live there, and a cover in motion has no usable position at all. A new blocker that can
+flip during an in-run wait belongs in the post-delay gate, not only in `will_drive`.
+Tests: `tests/test_apply_transition_architecture.py::TestPostDelayLiveForceGate`,
+`::TestApplyTransitionReReadsThePositionLive`,
+`tests/test_cover_logbook.py::TestMessageRendering::test_a_force_switched_during_the_delay_is_named`,
+`::TestNothingWouldHaveMoved::test_a_travelling_cover_is_never_already_there`.
 
 ---
