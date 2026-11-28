@@ -1183,6 +1183,20 @@
             return { mainAction, branchNum, isDefault };
         }
 
+        // HA fires automation_reloaded at EVERY automation on every save of ANY automation.
+        // An instance that was not saved has nothing to catch up, and since CCA 2026.11.28
+        // (#717) the global trigger gate drops its run. Only the gate's own condition counts.
+        const RELOAD_IGNORED = 'Reload event without a resume - nothing to catch up';
+        function isDroppedReloadEvent(triggerId, lastStep, config) {
+            if (triggerId !== 't_automation_reloaded') return false;
+            const m = lastStep && lastStep.match(/^condition\/(\d+)/);
+            if (!m) return false;
+            const conditions = (config && (config.conditions || config.condition)) || [];
+            const failed = conditions[parseInt(m[1])];
+            if (!failed) return true; // truncated trace: the trigger id is all there is
+            return String(failed.value_template || '').includes('t_automation_reloaded');
+        }
+
         // The leaf's one-line result: the run_result variable a leaf sets before it
         // falls through to the shared epilogue (#717). The last assignment wins.
         function findRunResult(innerTrace) {
@@ -1600,23 +1614,29 @@
             const lastStep = tInfo.last_step || 'N/A';
             const state = tInfo.state || 'unknown';
 
+            // HA's "Download trace" nests the config: { trace: { ..., trace: {steps}, config }, logbookEntries }
+            const config = trace.config || tInfo.config;
+
             // Extract branch. Resolved from the trace entries, not from last_step:
-            // since CCA 2026.10.06 (#717) every leaf falls through to one shared
+            // since CCA 2026.11.28 (#717) every leaf falls through to one shared
             // transition epilogue after the dispatch choose, so last_step of a
             // normal run points at that epilogue and no longer at choose/M.
             let branch = null;
             const dispatch = resolveDispatch(innerTrace, lastStep);
-            const branchMatch = lastStep.match(/choose\/(\d+)/);
+            const branchMatch = lastStep.match(/^action\/\d+\/choose\/(\d+)/);
+            const reloadIgnored = isDroppedReloadEvent(extractTrigger(innerTrace).id, lastStep, config);
             if (dispatch.branchNum !== null) {
-                branch = resolveBranch(dispatch.branchNum, trace.config);
+                branch = resolveBranch(dispatch.branchNum, config);
+            } else if (reloadIgnored) {
+                branch = { number: null, alias: RELOAD_IGNORED, ...PRE_DISPATCH_DEFINITIONS[RELOAD_IGNORED] };
             } else if (branchMatch) {
-                branch = resolveBranch(parseInt(branchMatch[1]), trace.config);
+                branch = resolveBranch(parseInt(branchMatch[1]), config);
             } else {
                 // A run that ended before the dispatch (recovery, calendar relevance)
                 // has an alias but no choose/M.
                 const actionMatch = lastStep.match(/^action\/(\d+)\//);
                 if (actionMatch) {
-                    branch = resolvePreDispatch(parseInt(actionMatch[1]), trace.config);
+                    branch = resolvePreDispatch(parseInt(actionMatch[1]), config);
                 }
             }
 
@@ -1636,18 +1656,31 @@
                     } else if (firstStep.result && firstStep.result.stop) {
                         stopReason = firstStep.result.stop;
                     }
-                    // Fallback for failed conditions
-                    else if (lastStep.includes('condition/')) {
+                    // Fallback for failed GLOBAL conditions (top-level "condition/N" only:
+                    // the shared epilogue ends a normal run in ".../if/condition/0")
+                    else if (/^condition\//.test(lastStep)) {
                         const condResult = firstStep.result;
-                        stopReason = condResult?.message || `Condition not met`;
+                        stopReason = reloadIgnored
+                            ? 'Reload event ignored: this automation was not resumed (helper is current)'
+                            : (condResult?.message || `Condition not met`);
                     }
                 }
             }
             // The leaf's run_result (#717): the former stop: message of the branch,
             // now a variable the leaf sets before it falls through to the epilogue.
+            // A run stopped while it waited in a delay (automation saved, reloaded or
+            // switched off) never got that far: the delay keeps `done: false`, and the
+            // result line then names the plan, not what happened.
             if (!stopReason) {
                 const runResult = findRunResult(innerTrace);
-                if (runResult) stopReason = runResult;
+                const last = innerTrace[lastStep] && innerTrace[lastStep][0];
+                const cutDelay = state !== 'running' && last && last.result &&
+                    last.result.delay !== undefined && last.result.done === false;
+                if (cutDelay) {
+                    stopReason = 'Run stopped during a delay' + (runResult ? ` (planned: ${runResult})` : '');
+                } else if (runResult) {
+                    stopReason = runResult;
+                }
             }
 
             // Extract all variables (Deep Merge)
