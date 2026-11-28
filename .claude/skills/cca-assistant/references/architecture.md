@@ -83,7 +83,8 @@ important local-scope exception. This outer-scope behavior requires Home
 Assistant 2025.4, which is why the blueprint declares `min_version: "2025.4.0"`;
 lowering it silently breaks the transition anchors and recovery decisions.
 
-**Every leaf branch computes exactly two things, then calls one shared anchor:**
+**Every leaf branch computes exactly two things, then falls through to one
+shared epilogue:**
 
 ```yaml
 sequence:
@@ -99,9 +100,60 @@ sequence:
         delay_s: "{{ drive_delay_standard }}" # pre-drive delay (0 = none)
       update_values:                          # state transition (reducer output)
         bas: "opn"
-  - *apply_transition
-  - stop: "..."
+  - variables:
+      run_result: "Opening executed"          # the former stop: message
+# ...no stop: - the run continues to the epilogue, the LAST top-level step:
+# - if: "{{ update_values is defined }}"     # a leaf produced a transition
+#   then:
+#     - *apply_transition                     # ONE expansion for every leaf
+#     - the user's manual / override-reset action, when post_action says so
 ```
+
+**The transition epilogue (CCA 2026.11.28, #717).** `*apply_transition` exists
+once for the whole dispatch, not once per leaf. A YAML alias is expanded into a
+full copy of the anchor body before Home Assistant validates the action tree,
+and it validates the tree of EVERY automation on every reload - including the
+reload HA performs when any single automation is saved. With one copy per leaf
+(64 expansions: 58 in the dispatch, 6 in the recovery gate) one instance was
+27,402 action nodes and ~12 MB of RAM; 20 instances blocked the event loop of
+an HA Green for about a minute per save. Two copies - the epilogue and the
+recovery gate - bring that to 4,096 nodes and ~2.5 MB; a reload of 20 instances
+dropped from 6.8 s to 0.9 s on the measuring machine (`tools/ha-harness/`).
+
+The epilogue is gated on `update_values is defined`. That is exactly "this path
+used to end in a per-leaf `*apply_transition`":
+
+- Every leaf sets `update_values` (`{}` for a pure sync) and never `stop:`s
+  afterwards - the stop would discard the transition. The former stop message
+  lives on as `run_result`; the trace tools read it from `changed_variables`.
+- Four handlers have a path that matches nothing and writes nothing (shading
+  start, shading end, the contact handler, the force handler's unknown-kind
+  guard). They fall out of the dispatch without `update_values` and skip the
+  epilogue. **Do not make the persist unconditional** to "honor Invariant 2":
+  the helper's `t` stamp feeds `stale_day`, so a write on a silent path changes
+  later recovery decisions (design-decisions.md).
+- Nothing before the dispatch may leave `update_values` defined in a run that
+  continues - the helper repair therefore relies on `*helper_update`'s
+  `| default({})` instead of setting `update_values: {}`. The recovery gate
+  defines it, but it runs *before* the dispatch and always ends in `stop:`; it
+  keeps the only other `*apply_transition` expansion. Its flip choose only
+  decides `new_base` / `recovered_shade`, the reconciliation body follows once.
+- The three `stop:` steps left inside the dispatch are the exits that never
+  had a transition.
+
+`TestSingleTransitionEpilogue` walks every path of the dispatch and pins all of
+the above. The equivalence with the per-leaf structure was additionally shown
+by running both in a real Home Assistant (`tools/ha-harness/`): 91 simulated
+households, identical cover calls, helper writes, logbook lines and run results.
+Run that comparison again before changing the shape of the epilogue, the
+dispatch or the anchors - the static tests cannot see a helper write that moved.
+
+One thing did change for trace reading: `run_result` is set by the leaf, i.e.
+BEFORE the transition is applied. A run that is stopped while it waits in the
+drive delay (the automation was saved, reloaded or switched off) therefore
+carries a result line although nothing happened. The marker is the unfinished
+delay (`done: false` on the last step); both trace tools report such a run as
+interrupted and label the line as the plan.
 
 A branch may additionally set `log_user: "<short English phrase>"` — the reason
 line for the cover logbook (`enable_logbook_cover`, Invariant 12). Leave it

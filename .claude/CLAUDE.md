@@ -85,7 +85,7 @@ One line each; full rationale, examples and edge cases in
 `references/invariants.md`. Violating any of these is a bug even if tests pass.
 
 1. **Never put position checks in branch conditions** — they belong in the branch's `will_drive` gate. A priority branch must always be consumed.
-2. **Every branch ends in `*apply_transition`** — its helper write is unconditional. Never call `*helper_update` / `*drive_with_actions` / `*tilt_move_action` directly from a branch (structurally enforced by `tests/test_apply_transition_architecture.py`).
+2. **Every leaf sets `update_values` and falls through to the one `*apply_transition` epilogue after the dispatch `choose:`** — the epilogue runs when `update_values` is defined, and its helper write is then unconditional. A leaf sets `update_values` (`{}` for a pure sync, + `run_result`, the former stop message) and never `stop:`s afterwards; a path without `update_values` writes nothing, which is only legitimate for the declared silent paths. Never alias `*apply_transition` inside a leaf (every alias is a full copy in the tree HA validates at reload, #717), never call `*helper_update` / `*drive_with_actions` / `*tilt_move_action` directly from a branch, never make the epilogue unconditional (structurally enforced by `tests/test_apply_transition_architecture.py`).
 3. **Realtime vs. helper state** — `states(sensor)` is live; `helper_json.*` is stale until the write. `effective_state` reads live contacts only while `is_ventilation_enabled`. In resident handlers always read the live sensors.
 4. **`resident_flags.*` reads the live sensor** — no stale-state problem; don't add workarounds.
 5. **`opened` beats `tilted`** — every tilted branch must check that the opened contact is not active.
@@ -136,3 +136,4 @@ Changelog: `docs/CHANGELOG.md` (symlinked from `blueprints/automation/CHANGELOG.
 - Every input has a `name:` and a non-technical `description:`; optional inputs have `default:`/constrained selectors; no internal field names in user-facing text.
 - The helper JSON is the primary debug artifact — keep every field meaningful and current; log a warning on unexpected states.
 - Adding/removing/reordering a branch of the main dispatch `choose:` requires updating the trace tools' branch maps (`tests/test_trace_tools_branch_map.py` pins this; details in `references/recovery.md`).
+- A change to the *shape* of the blueprint (anchors, the transition epilogue, the dispatch `choose:`, global conditions, trigger definitions) additionally needs the behaviour comparison against `origin/main` in a real Home Assistant: `tools/ha-harness/README.md`. The static tests cannot see a helper write that moved (#717).

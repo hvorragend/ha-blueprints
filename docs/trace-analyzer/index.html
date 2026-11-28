@@ -1546,6 +1546,25 @@
             branchAliases = branchAliasesFromConfig(config) || BRANCH_ORDER;
             const actions = (config && (config.actions || config.action)) || [];
             actionAliases = actions.map(step => (step && step.alias) || null);
+            globalConditions = (config && (config.conditions || config.condition)) || [];
+        }
+
+        // The global conditions of the trace currently loaded (empty for a truncated trace).
+        let globalConditions = [];
+
+        // HA fires automation_reloaded at EVERY automation on every save of ANY automation.
+        // An instance that was not saved has nothing to catch up, and since CCA 2026.11.28
+        // (#717) the global trigger gate drops its run - one such trace per instance per
+        // save. Only the gate's own condition counts: the same event stopped by an
+        // availability gate was not "ignored".
+        const RELOAD_IGNORED = 'Reload event without a resume - nothing to catch up';
+        function isDroppedReloadEvent(triggerId, lastStep) {
+            if (triggerId !== 't_automation_reloaded') return false;
+            const m = lastStep && lastStep.match(/^condition\/(\d+)/);
+            if (!m) return false;
+            const failed = globalConditions[parseInt(m[1])];
+            if (!failed) return true; // truncated trace: the trigger id is all there is
+            return String(failed.value_template || '').includes('t_automation_reloaded');
         }
 
         function preDispatchDefFor(actionNum) {
@@ -1936,8 +1955,9 @@
         }
 
         function analyzeTrace(trace) {
-            // Resolve branch names against this trace's own config (see BRANCH_ORDER)
-            setBranchAliases(trace.config);
+            // Resolve branch names against this trace's own config (see BRANCH_ORDER).
+            // HA's "Download trace" nests it: { trace: { ..., trace: {steps}, config }, logbookEntries }
+            setBranchAliases(trace.config || (trace.trace && trace.trace.config));
 
             // Extract main info from trace structure
             const traceInfo = trace.trace || {};
@@ -1947,6 +1967,7 @@
             const scriptExecution = traceInfo.script_execution || 'unknown';
             const timestamp = traceInfo.timestamp || {};
             const innerTrace = traceInfo.trace || {};
+            traceStillRunning = state === 'running';
 
             // Find trigger info
             const triggerInfo = extractTriggerInfo(innerTrace);
@@ -2006,13 +2027,15 @@
             html += `
                 <div class="condition-summary-card ${globalConditionsPassed ? 'pass' : 'fail'}">
                     <div class="condition-summary-header">
-                        <span class="condition-summary-status">${globalConditionsPassed ? '✅' : '❌'}</span>
+                        <span class="condition-summary-status">${globalConditionsPassed ? '✅' : (branchInfo.reloadIgnored ? '🔕' : '❌')}</span>
                         <div>Global Conditions</div>
                     </div>
                     <div class="condition-summary-detail">
                         ${globalConditionsPassed ?
                     'All global conditions were met, automation proceeded to branch evaluation.' :
-                    'A global condition was not met. The automation was blocked before branch selection.'}
+                    (branchInfo.reloadIgnored ?
+                    'Reload event ignored: some automation was saved or reloaded, this instance had nothing to catch up.' :
+                    'A global condition was not met. The automation was blocked before branch selection.')}
                     </div>
                 </div>
             `;
@@ -2492,13 +2515,96 @@
         // Those setup steps shift over blueprint versions, so the choose is not at
         // a fixed action index — derive it from the trace instead of hardcoding it.
         function getMainChooseAction(innerTrace, lastStep) {
-            const fromLast = lastStep && lastStep.match(/^action\/(\d+)\/choose\//);
-            if (fromLast) return parseInt(fromLast[1]);
-            for (const key of Object.keys(innerTrace || {})) {
+            const dispatch = resolveDispatch(innerTrace, lastStep);
+            return dispatch.mainAction !== null ? dispatch.mainAction : 6; // legacy fallback
+        }
+
+        // Which branch of the main dispatch choose ran - resolved from the trace
+        // entries, NOT from last_step. Since CCA 2026.11.28 (#717) every leaf falls
+        // through to one shared transition epilogue after the choose, so last_step
+        // of a normal run points at that epilogue ("action/15/then/...") and no
+        // longer at "action/N/choose/M/...". The executed branch is the one whose
+        // sequence left trace entries; HA also records the choice on the choose
+        // step itself. Older traces (leaf ends in stop:) resolve the same way.
+        function resolveDispatch(innerTrace, lastStep) {
+            const keys = Object.keys(innerTrace || {});
+            let mainAction = null;
+            for (const key of keys) {
                 const m = key.match(/^action\/(\d+)\/choose\//);
-                if (m) return parseInt(m[1]);
+                if (m) { mainAction = parseInt(m[1]); break; }
             }
-            return 6; // legacy fallback
+            if (mainAction === null && lastStep) {
+                const m = lastStep.match(/^action\/(\d+)\/choose\//);
+                if (m) mainAction = parseInt(m[1]);
+            }
+            if (mainAction === null) return { mainAction: null, branchNum: null, isDefault: false };
+
+            let branchNum = null;
+            const seqRe = new RegExp(`^action/${mainAction}/choose/(\\d+)/sequence`);
+            for (const key of keys) {
+                const m = key.match(seqRe);
+                if (m) { branchNum = parseInt(m[1]); break; }
+            }
+            if (branchNum === null) {
+                for (const key of [`action/${mainAction}/choose`, `action/${mainAction}`]) {
+                    const entry = innerTrace[key] && innerTrace[key][0];
+                    const choice = entry && entry.result && entry.result.choice;
+                    if (typeof choice === 'number') { branchNum = choice; break; }
+                }
+            }
+            const isDefault = branchNum === null && keys.some(k => k.startsWith(`action/${mainAction}/default/`));
+            return { mainAction, branchNum, isDefault };
+        }
+
+        // What an interrupted run left behind (see isInterruptedInDelay).
+        function interruptedEffect(branchInfo) {
+            return branchInfo.droveCover
+                ? 'a cover command was sent, the status helper was not updated'
+                : 'no cover command, the status helper was not updated';
+        }
+
+        // Pre-dispatch steps (recovery, calendar relevance, ...) have a name but no number.
+        function branchLabel(branchInfo) {
+            return branchInfo.number !== null && branchInfo.number !== undefined
+                ? `Branch ${branchInfo.number} (${branchInfo.name})` : branchInfo.name;
+        }
+
+        // True while last_step sits in the shared transition epilogue, the top-level
+        // step right after the dispatch choose (#717).
+        function isInsideEpilogue(innerTrace, lastStep) {
+            const dispatch = resolveDispatch(innerTrace, lastStep);
+            return dispatch.mainAction !== null && !!lastStep &&
+                lastStep.startsWith(`action/${dispatch.mainAction + 1}/`);
+        }
+
+        // A delay that was cut short keeps `done: false` in its trace result: Home
+        // Assistant only flips it once the timer has expired. A run whose LAST step is
+        // such a delay was stopped while it waited - the automation was saved, reloaded
+        // or switched off, or Home Assistant shut down. Since #717 the leaf has set
+        // run_result by then, so the result line names the plan, not what happened.
+        // A trace downloaded while the run is still waiting looks the same; the trace
+        // state tells the two apart.
+        let traceStillRunning = false;
+        function isInterruptedInDelay(innerTrace, lastStep) {
+            if (traceStillRunning) return false;
+            const data = innerTrace && innerTrace[lastStep] && innerTrace[lastStep][0];
+            const result = data && data.result;
+            return !!result && result.delay !== undefined && result.done === false;
+        }
+
+        // The leaf's one-line result. Before CCA 2026.11.28 every leaf ended in a
+        // stop: whose message named the outcome; since #717 the leaf sets the
+        // run_result variable instead and falls through to the shared epilogue.
+        // The last assignment wins (a retry path may set it after an earlier leaf).
+        function findRunResult(innerTrace) {
+            let result = null;
+            for (const key of Object.keys(innerTrace || {})) {
+                for (const step of innerTrace[key]) {
+                    const vars = step.changed_variables;
+                    if (vars && typeof vars.run_result === 'string') result = vars.run_result;
+                }
+            }
+            return result;
         }
 
         // OPT #2: Branch Decision Tree Visualization
@@ -2506,6 +2612,7 @@
             try {
                 let html = '<div class="branch-tree">';
 
+                const dispatch = resolveDispatch(innerTrace, lastStep);
                 const mainAction = getMainChooseAction(innerTrace, lastStep);
 
                 // Analyze all branches to understand which were evaluated
@@ -2534,21 +2641,27 @@
                         }
                     }
 
-                    // Check if this branch was executed
-                    if (lastStep.includes(`choose/${i}/sequence`) || lastStep.includes(`choose/${i}/default`)) {
+                    // Check if this branch was executed (resolved from the trace entries,
+                    // not from last_step - the run ends in the shared epilogue, #717)
+                    if (dispatch.branchNum === i) {
                         // Distinguish a real execution from a branch that was entered and
-                        // then skipped/aborted via a stop (no cover action) — issue #523.
+                        // then skipped/aborted (no cover action) — issue #523.
                         if (branchInfo && branchInfo.number === i && branchInfo.outcome === 'skipped') {
                             status = 'skipped';
                             reason = branchInfo.stopMsg
                                 ? `Branch entered, then skipped (no cover action): "${branchInfo.stopMsg}"`
                                 : 'Branch entered, then skipped (no cover action)';
+                        } else if (branchInfo && branchInfo.number === i && branchInfo.outcome === 'interrupted') {
+                            status = 'skipped';
+                            reason = `Branch entered, then the run was stopped during a delay — ${interruptedEffect(branchInfo)}`;
                         } else if (branchInfo && branchInfo.number === i && branchInfo.outcome === 'state_only') {
                             status = 'executed';
                             reason = `Branch executed — state updated, movement withheld: ${branchInfo.drive.reason}`;
                         } else {
                             status = 'executed';
-                            reason = 'Branch executed';
+                            reason = branchInfo && branchInfo.stopMsg
+                                ? `Branch executed: "${branchInfo.stopMsg}"`
+                                : 'Branch executed';
                         }
                     }
 
@@ -2583,9 +2696,9 @@
                     `;
                 }
 
-                if (lastStep.includes('default/')) {
+                if (dispatch.isDefault || lastStep.includes('default/')) {
                     // Only highlight as the path if it's the TOP LEVEL default action (not nested)
-                    const isMainDefault = lastStep.includes(`action/${mainAction}/default`);
+                    const isMainDefault = dispatch.isDefault || lastStep.includes(`action/${mainAction}/default`);
                     html += `
                         <div class="branch-item ${isMainDefault ? 'executed' : ''}" style="${isMainDefault ? 'border-left-color: var(--accent-green); background: rgba(0, 255, 136, 0.05);' : 'border-left-color: var(--border-color); background: var(--bg-tertiary); opacity: 0.8;'}">
                             <div class="branch-icon">⚙️</div>
@@ -2703,11 +2816,17 @@
 
         // Find where the condition chain failed
         function findFailedConditionChain(innerTrace, lastStep) {
-            // If we stopped at a condition, that's our failed chain
-            if (lastStep.includes('condition/')) {
+            // If we stopped at a global condition, that's our failed chain. Only the
+            // top-level path counts: the shared epilogue ends in ".../if/condition/0".
+            if (/^condition\//.test(lastStep)) {
                 return lastStep;
             }
-            // If we stopped in a choose block, analyze which condition failed
+            // A dispatch branch ran: analyze its entry conditions. Resolved from the
+            // trace entries - last_step points at the shared epilogue (#717).
+            const dispatch = resolveDispatch(innerTrace, lastStep);
+            if (dispatch.branchNum !== null) {
+                return `action/${dispatch.mainAction}/choose/${dispatch.branchNum}/conditions`;
+            }
             const chooseMatch = lastStep.match(/choose\/(\d+)\/sequence/);
             if (chooseMatch) {
                 return lastStep.replace('/sequence', '/conditions');
@@ -2820,7 +2939,7 @@
         // blocker" — the two cases a user reading "Branch Executed" cannot tell
         // apart (issue #731: Force Close bound to a humidity sensor that stays on).
         // The blocker order mirrors the cover-logbook line in the blueprint.
-        function analyzeDriveDecision(innerTrace, droveCover) {
+        function analyzeDriveDecision(innerTrace, droveCover, interrupted) {
             const plan = latestVariable(innerTrace, 'drive_plan');
             if (!plan || typeof plan !== 'object') return { planned: false, withheld: false };
             const truthy = (v) => v === true || v === 'true' || v === 'True';
@@ -2866,6 +2985,11 @@
                 const current = latestVariable(innerTrace, 'current_position');
                 decision.reason = 'Cover already at the target position';
                 decision.detail = `The movement was planned (target ${target}%), but the cover already reports ${current}% — within the position tolerance, so no command was sent.`;
+            } else if (interrupted) {
+                decision.withheld = true;
+                decision.kind = 'interrupted';
+                decision.reason = 'The run was stopped during the drive delay';
+                decision.detail = 'The command was due and the run was waiting for its drive delay when it was stopped: the automation was saved, reloaded or switched off, or Home Assistant shut down. The delay never finished, so nothing after it happened.';
             } else {
                 decision.withheld = true;
                 decision.kind = 'post_delay';
@@ -2891,18 +3015,33 @@
                     if (params.domain === 'input_text' && params.service === 'set_value') wroteHelper = true;
                 }
             }
-            const drive = analyzeDriveDecision(innerTrace, droveCover);
+            const interrupted = isInterruptedInDelay(innerTrace, lastStep) && !wroteHelper;
+            const drive = analyzeDriveDecision(innerTrace, droveCover, interrupted);
 
+            // The leaf's result line: a stop: message (the exits that leave the helper
+            // untouched, and every leaf before #717) or the run_result variable a leaf
+            // sets before it falls through to the shared epilogue.
             let stopMsg = null;
+            let resultSource = null;
             const sd = innerTrace[lastStep];
             if (sd && sd[0]) {
                 if (sd[0].stop) stopMsg = sd[0].stop;
                 else if (sd[0].result && sd[0].result.stop) stopMsg = sd[0].result.stop;
+                if (stopMsg) resultSource = 'stop';
             }
-            const isSkipMsg = stopMsg ? /skip|abort|waiting|pending|continue/i.test(stopMsg) : false;
+            if (!stopMsg) {
+                stopMsg = findRunResult(innerTrace);
+                if (stopMsg) resultSource = 'run_result';
+            }
+            // Parentheticals are detail, not the verdict: "Recovery executed (state: ..,
+            // pending: ..)" is not a skip just because it reports the pending phase.
+            const isSkipMsg = stopMsg
+                ? /skip|abort|waiting|pending|continue/i.test(stopMsg.replace(/\([^)]*\)/g, '')) : false;
 
             let outcome;
-            if (droveCover) {
+            if (interrupted) {
+                outcome = 'interrupted';         // stopped in a delay before the state was persisted
+            } else if (droveCover) {
                 outcome = 'executed';            // cover was physically driven
             } else if (isSkipMsg) {
                 outcome = 'skipped';             // branch entered, then skipped/aborted/waiting — no cover action
@@ -2915,16 +3054,18 @@
             } else {
                 outcome = stopMsg ? 'skipped' : 'entered';
             }
-            return { outcome, stopMsg, droveCover, wroteHelper, isSkipMsg, drive };
+            return { outcome, stopMsg, resultSource, droveCover, wroteHelper, isSkipMsg, drive, interrupted };
         }
 
         function extractBranchInfo(lastStep, innerTrace) {
-            // Parse branch from path like "action/9/choose/1/sequence/..."
-            // The first action/N/choose/M is the main dispatch; M is the branch number.
+            // The main dispatch branch is resolved from the trace entries (#717: the
+            // run ends in the shared epilogue, so last_step no longer carries
+            // "action/N/choose/M"); the last_step regex stays as the fallback.
             const exec = analyzeExecutionOutcome(innerTrace, lastStep);
+            const dispatch = resolveDispatch(innerTrace, lastStep);
             const match = lastStep.match(/action\/\d+\/choose\/(\d+)/);
-            if (match) {
-                const branchNum = parseInt(match[1]);
+            if (dispatch.branchNum !== null || match) {
+                const branchNum = dispatch.branchNum !== null ? dispatch.branchNum : parseInt(match[1]);
                 const branchDef = branchDefFor(branchNum);
                 return {
                     number: branchNum,
@@ -2934,6 +3075,7 @@
                     matched: true,
                     outcome: exec.outcome,
                     stopMsg: exec.stopMsg,
+                    resultSource: exec.resultSource,
                     droveCover: exec.droveCover,
                     wroteHelper: exec.wroteHelper,
                     drive: exec.drive
@@ -2942,11 +3084,15 @@
 
             // Check if stopped before branch evaluation
             if (lastStep.match(/^condition\/\d+/)) {
+                const reloadIgnored = isDroppedReloadEvent(extractTriggerInfo(innerTrace).id, lastStep)
+                    ? PRE_DISPATCH_DEFINITIONS[RELOAD_IGNORED] : null;
                 return {
                     number: null,
-                    name: 'Global Conditions',
-                    description: 'Stopped at global condition check before branch evaluation',
-                    icon: '🚫',
+                    name: reloadIgnored ? reloadIgnored.name : 'Global Conditions',
+                    description: reloadIgnored ? reloadIgnored.description
+                        : 'Stopped at global condition check before branch evaluation',
+                    icon: reloadIgnored ? reloadIgnored.icon : '🚫',
+                    reloadIgnored: !!reloadIgnored,
                     matched: false,
                     outcome: exec.outcome,
                     stopMsg: exec.stopMsg,
@@ -3143,12 +3289,13 @@
                 </div>
 
                 <div class="summary-card branch-info">
-                    <div class="card-label">${branchInfo.outcome === 'skipped' ? 'Branch Entered (Skipped)' : (branchInfo.outcome === 'state_only' ? 'Branch Executed (No Movement)' : 'Branch Executed')}</div>
+                    <div class="card-label">${branchInfo.reloadIgnored ? 'Event Ignored' : (branchInfo.outcome === 'skipped' ? 'Branch Entered (Skipped)' : (branchInfo.outcome === 'interrupted' ? 'Run Interrupted' : (branchInfo.outcome === 'state_only' ? 'Branch Executed (No Movement)' : 'Branch Executed')))}</div>
                     <div class="card-value">
                         ${branchInfo.icon} ${branchInfo.number !== null ? `(${branchInfo.number}) ` : ''}${branchInfo.name}
                     </div>
                     <div class="card-detail">${branchInfo.description}</div>
                     ${branchInfo.outcome === 'skipped' ? `<div class="card-detail" style="color: var(--accent-yellow); margin-top: 0.35rem;">↩️ Entered, then skipped — no cover action${branchInfo.stopMsg ? `: "${branchInfo.stopMsg}"` : ''}</div>` : ''}
+                    ${branchInfo.outcome === 'interrupted' ? `<div class="card-detail" style="color: var(--accent-yellow); margin-top: 0.35rem;">⏹️ Stopped during a delay — ${interruptedEffect(branchInfo)}${branchInfo.stopMsg && branchInfo.resultSource === 'run_result' ? `. Planned: "${branchInfo.stopMsg}"` : ''}</div>` : ''}
                     ${branchInfo.outcome === 'state_only' ? `<div class="card-detail" style="color: var(--accent-yellow); margin-top: 0.35rem;">⛔ State updated, movement withheld: ${branchInfo.drive.reason}${branchInfo.drive.entity ? ` (<code>${branchInfo.drive.entity}</code>)` : ''}</div>` : ''}
                 </div>
 
@@ -3167,6 +3314,9 @@
             // Prefer the real outcome (skip vs. action) when the trace is available.
             if (innerTrace) {
                 const exec = analyzeExecutionOutcome(innerTrace, lastStep);
+                if (exec.outcome === 'interrupted') {
+                    return '⏹️ Run stopped during a delay (automation saved, reloaded or switched off)';
+                }
                 if (exec.outcome === 'skipped') {
                     return '↩️ Branch entered, then skipped (no cover action)';
                 }
@@ -3175,14 +3325,24 @@
                 }
             }
 
+            // A global condition is the top-level path "condition/N". The shared epilogue
+            // (#717) ends a normal run in "action/N/then/1/if/condition/0" - not a stop.
+            if (/^condition\//.test(lastStep)) {
+                if (innerTrace && isDroppedReloadEvent(extractTriggerInfo(innerTrace).id, lastStep)) {
+                    return '🔕 Reload event ignored (nothing to catch up)';
+                }
+                return '🚫 Stopped at global condition';
+            }
+            if (innerTrace && isInsideEpilogue(innerTrace, lastStep)) {
+                const exec = analyzeExecutionOutcome(innerTrace, lastStep);
+                if (exec.droveCover) return '✅ Cover command sent, status saved';
+                return exec.wroteHelper ? '💾 Status saved, no movement' : '➖ Nothing to apply';
+            }
             if (lastStep.includes('choose') && lastStep.includes('default')) {
                 return '✅ Default action in branch';
             }
             if (lastStep.includes('sequence') && lastStep.includes('then')) {
                 return '✅ Then-block executed';
-            }
-            if (lastStep.includes('condition') && !lastStep.includes('choose')) {
-                return '🚫 Stopped at global condition';
             }
             if (lastStep.includes('choose') && lastStep.includes('conditions')) {
                 const condMatch = lastStep.match(/conditions\/(\d+)/);
@@ -3193,6 +3353,10 @@
             }
             if (lastStep.includes('action') && lastStep.includes('set_value')) {
                 return '💾 Helper updated';
+            }
+            const lastData = innerTrace && innerTrace[lastStep] && innerTrace[lastStep][0];
+            if (lastData && lastData.result && lastData.result.stop) {
+                return '⏹️ Run ended with a stop message';
             }
 
             return parts[parts.length - 1] || 'Unknown';
@@ -3207,7 +3371,7 @@
                 // Branch path was traversed, but it ended in a skip/abort/waiting stop —
                 // no cover was driven. Do NOT present this as a successful execution (issue #523).
                 interpretation = `
-                    <p><strong>Branch ${branchInfo.number} (${branchInfo.name})</strong> was <strong>entered</strong>, but then <strong>skipped</strong> — no cover action was taken.</p>
+                    <p><strong>${branchLabel(branchInfo)}</strong> was <strong>entered</strong>, but then <strong>skipped</strong> — no cover action was taken.</p>
                     <p>The branch is responsible for handling the trigger, so it is selected, but an internal check (e.g. the combined shading conditions) evaluated to <em>false</em>, so the automation stopped without moving the cover or writing the helper. "Branch traversed" is not the same as "branch executed".</p>
                 `;
 
@@ -3217,12 +3381,31 @@
                     'See the stop message below for the exact reason the branch skipped.'
                 ];
 
+            } else if (branchInfo.matched && branchInfo.outcome === 'interrupted') {
+                // The run was cut off while it waited in a delay: nothing after the delay
+                // happened, whatever the result line of the leaf says.
+                interpretation = `
+                    <p><strong>${branchLabel(branchInfo)}</strong> was entered and decided what to do — then the run was <strong>stopped while it waited in a delay</strong>.</p>
+                    <div class="fail-badge" style="display:inline-block; background:rgba(234, 179, 8, 0.2); color:var(--accent-yellow); padding:0.2rem 0.6rem; border-radius:4px; font-weight:600; margin-bottom:1rem;">
+                        ⏹️ ${interruptedEffect(branchInfo)}
+                    </div>
+                    <p>Home Assistant stops the running runs of an automation when that automation is saved, reloaded or switched off, and when Home Assistant itself shuts down. The delay in this trace never finished (<code>done: false</code>).${branchInfo.stopMsg && branchInfo.resultSource === 'run_result' ? ` The result line <em>"${branchInfo.stopMsg}"</em> is what the branch had planned, not what happened.` : ''}</p>
+                `;
+
+                suggestions = [
+                    'Check what happened at this moment: was this automation saved or switched off, or Home Assistant restarted?',
+                    'The next trace of this automation usually shows the catch-up: after a save or a restart CCA re-derives the target state (setting "Catch up after restart or outage").',
+                    branchInfo.droveCover
+                        ? 'The cover received a command, but the status helper was not updated. The next run corrects the stored state.'
+                        : 'The cover did NOT move and the helper was NOT changed by this run.'
+                ];
+
             } else if (branchInfo.matched && branchInfo.outcome === 'state_only') {
                 // The branch ran to its end and wrote the helper, but the planned movement
                 // was withheld. Name the blocker instead of "successfully executed" (issue #731).
                 const d = branchInfo.drive;
                 interpretation = `
-                    <p><strong>Branch ${branchInfo.number} (${branchInfo.name})</strong> was entered and ran to its end — but the cover was <strong>not moved</strong>. Only the stored state (helper) was updated.</p>
+                    <p><strong>${branchLabel(branchInfo)}</strong> was entered and ran to its end — but the cover was <strong>not moved</strong>. Only the stored state (helper) was updated.</p>
                     <div class="fail-badge" style="display:inline-block; background:rgba(234, 179, 8, 0.2); color:var(--accent-yellow); padding:0.2rem 0.6rem; border-radius:4px; font-weight:600; margin-bottom:1rem;">
                         ⛔ Movement withheld: ${d.reason}${d.entity ? ` — <code>${d.entity}</code>` : ''}
                     </div>
@@ -3246,19 +3429,29 @@
 
             } else if (branchInfo.matched) {
                 interpretation = `
-                    <p><strong>Branch ${branchInfo.number} (${branchInfo.name})</strong> was successfully entered and executed.</p>
+                    <p><strong>${branchLabel(branchInfo)}</strong> was successfully entered and executed.</p>
                 `;
 
-                if (lastStep.includes('default')) {
+                // Only read these hints from a last_step inside the branch itself: since
+                // #717 a normal run ends in the shared epilogue after the choose, whose
+                // own default/then steps say nothing about the branch.
+                const mainChoose = resolveDispatch(innerTrace, lastStep).mainAction;
+                const insideBranch = branchInfo.number !== null && mainChoose !== null &&
+                    lastStep.startsWith(`action/${mainChoose}/choose/${branchInfo.number}/`);
+                if (insideBranch && lastStep.includes('default')) {
                     interpretation += `<p>The automation reached the <strong>default action</strong> within the branch, meaning the main path was taken.</p>`;
                 }
 
-                if (lastStep.includes('then/0')) {
+                if (insideBranch && lastStep.includes('then/0')) {
                     interpretation += `<p>A conditional block's <strong>then</strong> section was executed (condition was true).</p>`;
                 }
 
+                if (!insideBranch && lastStep.includes('action') && branchInfo.wroteHelper) {
+                    interpretation += `<p>The branch handed its transition to the shared <strong>epilogue</strong> after the dispatch (one delay/drive/persist step for every branch), which wrote the Cover Status Helper.</p>`;
+                }
+
                 // Check if it was a cover movement or helper update
-                if (lastStepData && lastStepData[0]) {
+                if (insideBranch && lastStepData && lastStepData[0]) {
                     const result = lastStepData[0].result;
                     if (result && result.choice === 'default') {
                         interpretation += `<p>Result: <code>choice: default</code> - Standard path taken.</p>`;
@@ -3277,7 +3470,17 @@
                 interpretation = `<p>The automation <strong>did not enter any branch</strong>. It stopped at: <code>${lastStep}</code></p>`;
 
                 // Analyze why no branch was matched
-                if (lastStep.includes('condition')) {
+                if (branchInfo.reloadIgnored) {
+                    interpretation = `
+                        <p><strong>${branchInfo.icon} ${branchInfo.name}</strong> — ${branchInfo.description}.</p>
+                        <p>Home Assistant sends the <code>automation_reloaded</code> event to <em>every</em> automation whenever <em>any</em> automation is saved or reloaded. This instance was not the one that changed, its stored status is current, so the global trigger gate dropped the event before any action ran.</p>
+                    `;
+                    suggestions = [
+                        'This is expected: one such entry per CCA automation for every automation you save.',
+                        'The cover did NOT move and the helper was NOT changed.',
+                        'If these entries push the traces you need out of the list, raise "Number of stored traces" in the blueprint settings.'
+                    ];
+                } else if (/^condition\//.test(lastStep)) {
                     const condResult = lastStepData && lastStepData[0] ? lastStepData[0].result : null;
                     const condName = (condResult && condResult.message) ? condResult.message : 'Condition check';
 
@@ -3316,6 +3519,17 @@
                         <p style="font-size: 1.1rem; color: var(--accent-purple); font-weight: 500;">"${stopMsg}"</p>
                     `;
                 }
+            }
+            // The leaf's run_result (#717): the former stop: message of the branch,
+            // now a variable set before the leaf falls through to the shared epilogue.
+            const runResult = findRunResult(innerTrace);
+            if (runResult) {
+                interpretation += `
+                    <div class="stop-badge" style="display:inline-block; background:rgba(139, 92, 246, 0.2); color:var(--accent-purple); padding:0.2rem 0.6rem; border-radius:4px; font-weight:600; margin-bottom:1rem; margin-top: 1rem;">
+                        🏁 Run result
+                    </div>
+                    <p style="font-size: 1.1rem; color: var(--accent-purple); font-weight: 500;">"${runResult}"</p>
+                `;
             }
 
             document.getElementById('lastStepContent').innerHTML = `
@@ -4094,7 +4308,7 @@ BRANCH
 Number: ${branchInfo.number !== null ? branchInfo.number : 'None'}
 Name: ${branchInfo.name}
 Description: ${branchInfo.description}
-Outcome: ${branchInfo.outcome === 'skipped' ? 'ENTERED, THEN SKIPPED (no cover action)' : (branchInfo.outcome === 'state_only' ? `EXECUTED WITHOUT MOVEMENT (state updated, movement withheld: ${branchInfo.drive.reason}${branchInfo.drive.entity ? ` — ${branchInfo.drive.entity}` : ''})` : (branchInfo.outcome === 'executed' ? 'Executed' : (branchInfo.outcome || 'N/A')))}${branchInfo.stopMsg ? `\nStop message: "${branchInfo.stopMsg}"` : ''}
+Outcome: ${branchInfo.outcome === 'skipped' ? 'ENTERED, THEN SKIPPED (no cover action)' : branchInfo.outcome === 'interrupted' ? `RUN STOPPED DURING A DELAY (${interruptedEffect(branchInfo)})` : (branchInfo.outcome === 'state_only' ? `EXECUTED WITHOUT MOVEMENT (state updated, movement withheld: ${branchInfo.drive.reason}${branchInfo.drive.entity ? ` — ${branchInfo.drive.entity}` : ''})` : (branchInfo.outcome === 'executed' ? 'Executed' : (branchInfo.outcome || 'N/A')))}${branchInfo.stopMsg ? `\n${branchInfo.resultSource === 'stop' ? 'Stop message' : (branchInfo.outcome === 'interrupted' ? 'Planned result (not reached)' : 'Run result')}: "${branchInfo.stopMsg}"` : ''}
 
 LAST STEP
 ---------

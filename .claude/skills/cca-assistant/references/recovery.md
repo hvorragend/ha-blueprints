@@ -39,7 +39,7 @@ opt-in — `auto_recover_after_manual_reset` (default: disabled), independent of
 `recovery_mode`.** CCA 2026.08.22 (issues #668/#677): a live reset used to drive
 unconditionally once `manual_reset_event` was introduced, which resurfaced the resting-state
 class from Issue #553 (an `'opn'` cascade fallback with no opening automation ever configured)
-as a surprise movement. `manual_reset_recovery_hold` in the shared `recovery_apply` body now
+as a surprise movement. `manual_reset_recovery_hold` in the shared reconciliation body ("Recovery: reconcile the cascade and drive") now
 gates the reset's contribution to `will_drive` on two things: the opt-in itself, and — even
 when it is on — refusing to drive when `recovered_state == 'opn' and not is_opening_scheduled
 and live_force == 'non'`. The `live_force == 'non'` term matters because `recovered_state`
@@ -374,11 +374,43 @@ platform writes the first state: `this` is `None`, so there is no entity id to c
 save of the blueprint inputs is a reload of the edited automation — *after* the new
 entities are attached, so the freshly resumed instance receives it and the recovery gate
 claims the run via `automation_resumed` (action scope, where `this` is re-read at run
-time and reliable). The event reaches **every** automation, not just the saved one; a run
-the gate does not claim is stopped silently by the *"Reload event without a resume"*
-pre-dispatch step (it has a `PRE_DISPATCH_DEFINITIONS` entry in both trace tools). The
-event also makes the sibling claims (`instance_activated`, `midnight_reset_missed`)
-prompt on a reload instead of waiting for the next regular trigger.
+time and reliable). The event also makes the sibling claims (`instance_activated`,
+`midnight_reset_missed`) prompt on a reload instead of waiting for the next regular
+trigger.
+
+**The event reaches every automation, on every save of any automation** — the UI save
+reloads by id, so only the saved automation is re-created, but HA validates the whole
+automation domain for it and the event it fires afterwards carries no id. An instance that was not saved has nothing to catch up, and since CCA
+2026.11.28 (#717) the **global trigger gate** drops its run before the actions: a full run
+per instance per save (top-level variables, anchor definitions, every pre-dispatch step)
+was ~0.4 s each on an HA Green. The arm passes the event when
+
+- the recovery gate would claim it — the arm repeats the gate's claim terms
+  (`manual_reset_event or automation_resumed or instance_activated or
+  midnight_reset_missed`), pinned by a parity test over every combination; or
+- the helper is **not a current v6 status** (`"v":6` on the raw state, Pattern-K bounded,
+  AF guarded): the init, the v5 migration and the friendly "helper not configured" stop
+  live in the pre-dispatch steps. Such a run is not claimed afterwards and still ends in
+  the *"Reload event without a resume"* pre-dispatch step (`PRE_DISPATCH_DEFINITIONS`
+  entry in both trace tools).
+
+What a dropped run no longer does, on purpose: the stale-key cleanup of an otherwise
+current v6 helper (`helper_repair == 'cleaned'`) and the three configuration-error stops
+with their log lines. None of them is prompted by the reload event - the same steps sit
+before the dispatch of every regular run, and nothing reads the helper in between. An
+instance with a configuration error therefore logs it once per regular trigger and no
+longer once more for every save of an unrelated automation.
+
+The second exemption must read the **raw** state. `helper_json` (and with it
+`helper_ts_write`) reports `t = now` for a helper that was never written, so a gate keyed on
+the snapshot drops the first reload event of a freshly created instance — found by running
+both variants in a real HA (`tools/ha-harness/`): the init and the recovery it prompts
+arrived with the next regular trigger, almost an hour late in the failing scenario. Tests:
+`tests/test_reload_event_gate.py`. They render the gate with stubbed variables; whether the
+saved instance really gets its recovery run through the gate is a property of HA's reload
+order and only shows in a real instance - run the harness with `CCA_RELOAD=save_id` after
+any change to this arm, the event trigger or the recovery claim terms (124 reload events
+ended in a recovery run on both sides when the arm was introduced).
 
 **The template also mirrors the availability gates** (CCA 2026.07.13 V6): `critical_ready` (cover, plus the custom position sensor when it is the source) and `contact_ready` (the Tier-2 rule verbatim, including the #622 per-contact refinement: a stateless *opened* contact only blocks while `helper.win == 'opn'`, a stateless *tilted* contact while `helper.win != 'cls'`, scoped to `is_ventilation_enabled`). This is not decoration — the trigger has exactly **one** false→true edge, and an edge that fires into a run the gates block is *consumed*: the template stays true, never re-fires, and `automation_resumed` stays armed until the first regular trigger, which the claim then eats. With the opt-in **off** that claimed run is a hygiene-only `stop:` — a restart where the cover takes longer than ~90 s to come back (Zigbee hub after a host reboot) would swallow e.g. the 07:00 opening, and with the opt-in off no gated `t_recovery` source exists to run the hygiene earlier. With the readiness clauses the edge arrives exactly when the run can pass the gates (the `states()` reads register listeners, so the cover's return re-evaluates the template). The user's `auto_global_condition` can still block the run — not mirrorable, pre-existing, documented under "Not repairable, by design". Tests: `TestResumeTrigger::test_it_waits_for_the_cover_to_be_usable` and siblings.
 
@@ -394,11 +426,11 @@ prompt on a reload instead of waiting for the next regular trigger.
 
 It sits **before** the main `choose:`, as a plain `if/then` step next to the helper init, the v5 migration, the forecast load and the calendar-relevance check — not as a branch inside the dispatch. It has to run before everything else (on a resumed run it claims every trigger, piece 2 above), and inside the choose that would mean inserting a branch at index 0.
 
-**Adding, removing or reordering a branch of the dispatch `choose:` means touching the trace tools.** `docs/trace-analyzer` and `docs/trace-compare` parse the HA trace path `action/N/choose/M` and resolve `M` against the branch **aliases** — primarily those in the trace's own config, and against the static `BRANCH_ORDER` list when the trace was pasted truncated and carries no config. `BRANCH_ORDER` must therefore mirror the `choose:` order exactly, and `BRANCH_DEFINITIONS` (keyed by alias) must have an entry for every branch. `tests/test_trace_tools_branch_map.py` fails when either drifts.
+**Adding, removing or reordering a branch of the dispatch `choose:` means touching the trace tools.** `docs/trace-analyzer` and `docs/trace-compare` find the executed branch in the trace entries (`action/N/choose/M/sequence/...` — since #717 a normal run ends in the shared epilogue after the choose, so `last_step` no longer names the branch; `resolveDispatch` in both tools) and resolve `M` against the branch **aliases** — primarily those in the trace's own config, and against the static `BRANCH_ORDER` list when the trace was pasted truncated and carries no config. `BRANCH_ORDER` must therefore mirror the `choose:` order exactly, and `BRANCH_DEFINITIONS` (keyed by alias) must have an entry for every branch. `tests/test_trace_tools_branch_map.py` fails when either drifts.
 
 Because the recovery is *not* a branch, it carries no `choose/M` and would read as "No branch executed". Both tools therefore resolve a run that ended in a pre-dispatch step through the step's own `alias:` (`PRE_DISPATCH_DEFINITIONS`) — same mechanism for the calendar-relevance check. A new pre-dispatch step that can `stop:` a run needs an entry there, or its traces become anonymous.
 
-Keeping the recovery out of the choose leaves the branch indices `0..13` untouched. `stop:` behaves identically in both places, so the control flow is unchanged. `TestResumedRunClaimsEveryTrigger.test_the_recovery_gate_runs_before_the_dispatch` pins the placement and asserts the gate is not *also* inside the choose.
+Keeping the recovery out of the choose leaves the branch indices `0..13` untouched. The recovery still ends in its own `stop:` (it runs before the dispatch, so it cannot use the dispatch epilogue) and therefore carries the only `*apply_transition` expansion besides that epilogue (#717); its flip choose only decides `new_base` / `recovered_shade`, the reconciliation body runs once after the choose. `TestResumedRunClaimsEveryTrigger.test_the_recovery_gate_runs_before_the_dispatch` pins the placement and asserts the gate is not *also* inside the choose.
 
 #### Half 2 — the recovery (`t_recovery` → the recovery gate)
 
@@ -509,7 +541,7 @@ against *which trigger actually fires it*.
 
 `override_expired` is a global variable, not a branch-local one, because `recovery_allowed` and the `man` write both need it, and the reset triggers latch (see the table above). It clears `man` without driving, a deliberate Invariant 7 exception (same class as the midnight reset). `manual_reset_event` is the live-trigger counterpart: it claims the explicit release before dispatch and makes the same reducer schedule-aware even when restart/outage catch-up is disabled.
 
-**Rule for any new gate:** before adding a condition that stops a run, list every trigger it can suppress and ask *"if this fires exactly once and I drop it, does anything ever fire again?"* If the answer is no, the gate needs an exemption (contact triggers), a repair path (helper init), or a re-evaluation in the recovery gate (override, shading, force, base). Two of the three gates in this design needed one — assume the next one does too.
+**Rule for any new gate:** before adding a condition that stops a run, list every trigger it can suppress and ask *"if this fires exactly once and I drop it, does anything ever fire again?"* If the answer is no, the gate needs an exemption (contact triggers), a repair path (helper init), or a re-evaluation in the recovery gate (override, shading, force, base). Two of the three gates in this design needed one — assume the next one does too. The fourth one did: the reload arm of the trigger gate (#717) suppresses only `t_automation_reloaded`, which re-fires on every reload, and still needed both an exemption (the claimed runs) and a repair path (a helper that is not a current v6 status) — see *1b* above.
 
 **Not repairable, by design:** `auto_global_condition` (the user's own global condition). If it is false when the recovery run fires, the run is dropped and nothing re-triggers when it later becomes true — CCA cannot watch an arbitrary user condition. This is pre-existing behavior for every trigger, not new.
 
@@ -552,23 +584,25 @@ if: &auto_down_condition_check                  (anchored here; aliased by the c
 
 choose: "ventilation floor allowed?"           (&auto_ventilate_condition_check —
   - condition ok  → recovered_vent_ok: true      the SAME node all 7 live vent leaves alias)
-                    → &recovery_flip
-  default         → recovered_vent_ok: false   → *recovery_flip
+  default         → recovered_vent_ok: false
 
-&recovery_flip = choose:
+choose: "apply the additional condition to a caught-up base flip"
   - "catching up an opening"  → recovery_catch_up and recovered_base == 'opn' and helper base != 'opn'
                                 + base_gates.opening.schedule_ok
                                 + base_gates.opening.override_ok or override_expired
                                 + base_gates.opening.once_ok
-                                (no !input condition — #698)            → new_base: 'opn'  → *recovery_apply
+                                (no !input condition — #698)            → new_base: 'opn'
   - "catching up a closing"   → … + not is_evening_phase or base_gates.closing.schedule_ok
                                 + base_gates.closing.override_ok or override_expired
                                 + base_gates.closing.once_ok
                                 (no !input condition — #698 mirror)     → new_base: 'cls'
-                                                                          + recovered_shade: false  → *recovery_apply
-default:                        no flip, or a gate said no              → new_base: helper → *recovery_apply
+                                                                          + recovered_shade: false
+default:                        no flip, or a gate said no              → new_base: helper
 
-recovery_apply:
+"Recovery: reconcile the cascade and drive"    (ONE body after both chooses — script
+                                                variables are global since HA 2025.4; the
+                                                former &recovery_flip / &recovery_apply
+                                                aliases expanded the drive anchors 6x, #717)
   caught-up closing + tilted + condition refused
     → recovered_cascade_window='cls' (C-B falls through to C-E)
   every other path
