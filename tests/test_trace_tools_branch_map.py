@@ -190,7 +190,7 @@ def _js_string_const(html: str, name: str) -> str:
 
 @pytest.mark.parametrize("tool", TOOLS)
 class TestEpilogueTraces:
-    """Since CCA 2026.11.28 (#717) a leaf no longer ends in its own apply_transition copy
+    """Since CCA 2026.12.16 (#717) a leaf no longer ends in its own apply_transition copy
     and a stop: - it sets run_result and falls through to the one transition epilogue after
     the dispatch choose. A trace of a normal run therefore ends in the epilogue
     ("action/N+1/then/1/if/condition/0"), not in "action/N/choose/M/...". Every heuristic

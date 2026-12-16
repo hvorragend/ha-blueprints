@@ -7,7 +7,7 @@ household differs.
 
 --ignore-reload-runs  leave out the runs of an automation_reloaded event that had nothing
                       to do, in whichever way a version ended them (a stop: before the
-                      dispatch, or - since CCA 2026.11.28 - the global trigger gate).
+                      dispatch, or - since CCA 2026.12.16 - the global trigger gate).
 -v                    list every result line that was reached, with its count.
 """
 import collections

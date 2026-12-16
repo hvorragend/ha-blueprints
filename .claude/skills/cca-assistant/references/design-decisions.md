@@ -440,7 +440,7 @@ the end side: in-memory timer (restart/reload/save discards it), no trace for an
 Pinned by `tests/test_shading_start_wait_in_trigger.py`; the end-side file pins that the other start
 triggers stay without `for:`.
 
-### The transition epilogue is gated — the silent paths stay silent (#717, CCA 2026.11.28)
+### The transition epilogue is gated — the silent paths stay silent (#717, CCA 2026.12.16)
 
 **The decision.** The shared `*apply_transition` epilogue after the dispatch `choose:` runs only
 when `update_values` is defined. Four handlers have a path on which nothing inside matched —
@@ -459,7 +459,7 @@ stamp changed, plus one automation-logbook line with `update={}`. `t` is not cos
 
 Run in a real Home Assistant against the per-leaf structure, the unconditional epilogue produced a
 different helper/logbook transcript in 5 of 9 simulated households (contact changes that match no
-sub-branch are everyday events). With the gate, the port to 2026.11.28 was compared against
+sub-branch are everyday events). With the gate, the port to 2026.12.16 was compared against
 2026.10.23 on 91 households (60 random, 30 shading stress, one scripted day; 8,769 runs, 47 distinct
 result lines): every cover call, helper write, logbook line and run result identical. The same
 households with every reload turned into a save of the simulated instance itself (124 reload

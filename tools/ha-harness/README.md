@@ -73,7 +73,7 @@ above on four cores.
   through a YAML edit. Run the comparison once without and once with `save_id` whenever
   the change touches the reload event or the recovery gate.
 - `--ignore-reload-runs` leaves out the runs of a reload event that had nothing to do,
-  however a version ended them. Needed to compare a version from before CCA 2026.11.28
+  however a version ended them. Needed to compare a version from before CCA 2026.12.16
   (the run ends at a `stop:`) with a later one (the global trigger gate drops it).
 
 A difference is not automatically a bug in the new version - but it is never noise.
@@ -91,7 +91,7 @@ one process per blueprint. The absolute numbers depend on the machine; the ratio
 two versions carries over. Reference from the #717 work (x86 container, 20 instances,
 Home Assistant 2026.10.4):
 
-| | 2026.10.23 | 2026.11.28 |
+| | 2026.10.23 | 2026.12.16 |
 |---|---|---|
 | Action nodes per instance | 27,402 | 4,096 |
 | RAM per instance | 12.4 MB | 2.5 MB |
