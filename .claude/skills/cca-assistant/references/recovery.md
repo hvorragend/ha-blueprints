@@ -500,6 +500,37 @@ A blocked automation **silently loses** every event of the outage: time/calendar
 
 **Known limitation 2 (`for: 30s`):** a HA state trigger with `for` requires the entity to *stay in the state it recovered into* for the whole period. If it changes again within those 30 s — a cover going `unavailable → open → closed` because something drives it — the pending trigger is cancelled and never fires. After a restart `homeassistant: start` covers this; for a mid-day integration outage the run is simply lost until the next trigger. The settle time is the price for not firing on a flapping entity; do not remove it without replacing that protection.
 
+#### No time axis: the environment thresholds are the schedule (CCA 2026.12.22 V2, #745)
+
+With `is_time_control_disabled` no phase exists, and until 2026.12.22
+`recovered_base` simply returned the helper base ("nothing to re-derive"). Real
+report (#745): sun elevation fixed, up 0° / down −2°, no time windows,
+`enable_recovery: always`. HA was down 16:40–16:48 while the sun went from −1.02°
+to −2.41°. `t_close_5` is a template/numeric trigger that was already true at
+attach and never fired; the recovery logged `sun_elev=-2.41` and kept
+`bas: 'opn'`. Without a late-time backstop the base stayed `'opn'` all night, and
+every Force-Close release (rain sensor) drove the cover **open** in the dark via
+`recovery_target=opn`.
+
+`recovered_base` now reads the two shared projections when at least one
+environment feature is enabled:
+
+| `environment_allows_closing` | `environment_allows_opening` | `recovered_base` |
+|---|---|---|
+| true | false | `cls` |
+| false | true | `opn` |
+| false | false (reading inside the band, or sensor unavailable → `float(default=threshold)`) | helper base |
+| true | true (OR operator with contradicting sensors, or a feature enabled without its sensor) | helper base |
+
+Only the two unambiguous rows re-derive; the band keeps R5 (the last crossing
+decides, and only the helper remembers it). The flip conditions are unchanged:
+`schedule_ok` and the night clause are both true without time control, `once_ok`
+and every drive hold apply as before. The trigger's `for:` duration is not
+replayed — same trade as the caught-up flip between the early and late times.
+
+**Rule:** a schedule source that has no time axis still has a *current verdict*.
+"Nothing to re-derive" is only true where the present reading is ambiguous.
+
 #### The orphan audit — what a dropped run costs, and who repairs it
 
 Every gate creates the same hazard: a run that is blocked (or a trigger that fires while HA is starting) is **gone**. `trigger: template` and `trigger: numeric_state` fire only on a `false → true` transition, so a **latching** condition — one that stays true after the drop — never fires again. This table is the checklist to re-run whenever a gate or a trigger is added:
@@ -631,9 +662,11 @@ unconditionally) — but `recovered_base` reads `is_evening_phase`, which starts
 The flip branches therefore apply the normal branches' environment gate — since
 CCA 2026.08.01 by consuming the **same** `base_gates.*.schedule_ok` projection the
 live entries consume (the flip context neutralizes the extra clauses: a
-`recovered_base` of `'opn'` only ever comes from `is_daytime_phase`, and a flip
-never happens with time control disabled — the reduction is pinned by
-`TestEnvironmentGatesTheCaughtUpBaseFlip`). The closing flip composes
+`recovered_base` of `'opn'` only ever comes from `is_daytime_phase` — the
+reduction is pinned by `TestEnvironmentGatesTheCaughtUpBaseFlip`). With time
+control **disabled** the projection is constantly true (the live entry relies on
+its environment trigger having fired), so there `recovered_base` itself carries
+the environment verdict — see "No time axis" below (#745). The closing flip composes
 `not is_evening_phase or …` on top, which keeps the **night clause
 unconditional** (between midnight and the opening time there is no environment
 gate in the normal flow either, and refusing that flip would strand a swallowed
