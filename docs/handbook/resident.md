@@ -39,6 +39,12 @@ Configure how the automation responds to resident sensor changes.
 - **Opening enabled**: Cover opens when resident wakes up, but only if time, brightness, and sun elevation conditions are met
 - **Closing enabled**: Cover closes when resident goes to sleep (immediate, ignores other conditions)
 
+> 💨 **Tilted window:** With ventilation allowed while the resident is present, a tilted window
+> keeps the cover at least at the ventilation position. When the resident sensor switches on, a
+> cover standing *below* it is raised. A cover standing *above* it is lowered only if it would
+> otherwise close (*Closing enabled*), or if *"Lower cover to ventilation position when window
+> tilts and cover is above"* is selected in the [contact settings](contacts#auto_ventilate_options).
+
 > 💡 **Vacation tip:** The resident sensor does not have to be a bed sensor — a shared
 > `input_boolean.vacation_mode` turns this feature into a whole-house vacation mode:
 > covers close when you leave and stay closed, while Force functions (e.g. a

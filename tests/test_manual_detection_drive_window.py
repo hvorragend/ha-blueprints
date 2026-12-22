@@ -311,3 +311,52 @@ class TestHelperLengthBudget:
 
     def test_recommended_length_still_sufficient(self):
         assert len(self._max_helper_json()) <= 254
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #743 / Bug Pattern BF: the manual run queues behind the drive that caused its
+# trigger - its own helper snapshot predates that drive's `d` stamp
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestSettleWindowReadsTheLastDriveLive:
+    DRIVE_TIME = 90
+    LONG_AGO = NOW_TS - 6 * 3600
+
+    def _detects(self, live: str, snapshot_d: int, helper=HELPER_ENTITY) -> bool:
+        condition = next(
+            str(c) for c in _find_branch_by_alias(MANUAL_BRANCH_ALIAS)["conditions"]
+            if "drive_time" in str(c)
+        )
+        env = _make_env({HELPER_ENTITY: live})
+        rendered = env.from_string(condition).render(
+            cover_status_helper=helper, invalid_states=INVALID_STATES,
+            helper_ts_drive=snapshot_d, drive_time=self.DRIVE_TIME,
+        )
+        return ast.literal_eval(rendered.strip())
+
+    @staticmethod
+    def _helper(d) -> str:
+        return json.dumps(dict(CURRENT_HELPER, d=d))
+
+    def test_a_drive_finished_while_queued_suppresses(self):
+        assert self._detects(self._helper(NOW_TS), self.LONG_AGO) is False
+
+    def test_a_genuine_manual_change_is_still_detected(self):
+        assert self._detects(self._helper(self.LONG_AGO), self.LONG_AGO) is True
+
+    def test_the_window_ends_after_drive_time_plus_a_minute(self):
+        edge = NOW_TS - self.DRIVE_TIME - 60
+        assert self._detects(self._helper(edge), self.LONG_AGO) is False
+        assert self._detects(self._helper(edge - 1), self.LONG_AGO) is True
+
+    @pytest.mark.parametrize("live", [
+        "unavailable", "unknown", "",
+        json.dumps({k: v for k, v in CURRENT_HELPER.items() if k != "d"}),
+    ])
+    def test_an_unusable_helper_falls_back_to_the_snapshot(self, live):
+        assert self._detects(live, NOW_TS) is False
+        assert self._detects(live, self.LONG_AGO) is True
+
+    def test_without_a_helper(self):
+        assert self._detects("unknown", self.LONG_AGO, helper=[]) is True

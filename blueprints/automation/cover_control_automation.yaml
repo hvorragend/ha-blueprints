@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.12.22 V2
+    **Version**: 2026.12.22 V3
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -2745,7 +2745,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.12.22 V2"
+  version: "2026.12.22 V3"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -8143,9 +8143,26 @@ actions:
                           - "{{ is_ventilation_enabled }}"
                           - *auto_ventilate_condition_check
                         sequence:
+                          # The ventilation position is a floor: an arrival lowers the
+                          # cover onto it only where it would otherwise close for
+                          # privacy, or with the lower-from-above option (#746)
+                          - alias: "Resident arriving: evaluate the closing condition for the ventilation floor"
+                            if:
+                              - "{{ is_down_enabled and resident_flags.closing_trigger }}"
+                              - *auto_down_condition_check
+                            then:
+                              - variables:
+                                  arrive_lowering_ok: true
+                            else:
+                              - variables:
+                                  arrive_lowering_ok: "{{ ventilation_flags.if_lower_enabled }}"
                           - variables:
-                              will_drive: "{{ state_gates.vnt }}"
-                              log_user: "the resident is present, staying at the ventilation position"
+                              will_drive: >-
+                                {{ state_gates.vnt and
+                                   (arrive_lowering_ok or
+                                    not position_comparisons.current_above_ventilate or
+                                    (current_position - ventilate_position) | abs <= position_tolerance) }}
+                              log_user: "the resident is present, {{ 'staying at the ventilation position' if will_drive or in_ventilate_position else 'the cover stays where it is' }}"
                               drive_plan: "{{ dict(state_targets.vnt, run=will_drive, delay_s=drive_delay_standard) }}"
                               update_values:
                                 # Resident arriving, window tilted — hold ventilate position
@@ -8468,7 +8485,12 @@ actions:
           - "{{ trigger.id is defined }}"
           - "{{ trigger.id in ['t_manual_position', 't_manual_tilt'] }}"
           - "{{ not (trigger.id == 't_manual_position' and in_reset_override_position and helper_state_manual) }}"
-          - "{{ as_timestamp(now()) > helper_ts_drive + drive_time | default(90) + 60 }}"
+          # Live re-read: this run may have queued behind the drive that caused its
+          # trigger, and that drive stamps `d` only at its very end (#743)
+          - >-
+            {% set live = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
+            {% set live_drive = (live | from_json(default={})).d if live not in invalid_states else none %}
+            {{ as_timestamp(now()) > live_drive | default(helper_ts_drive, true) | int + drive_time | default(90) + 60 }}
           - "{{ trigger.from_state is not none and trigger.to_state is not none }}"
           - "{{ trigger.from_state.state not in invalid_states }}"
           - "{{ trigger.to_state.state not in invalid_states }}"

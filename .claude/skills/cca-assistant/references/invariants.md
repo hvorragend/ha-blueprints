@@ -183,7 +183,8 @@ midnight reset, and recovery of an expired override) remain explicit updates.
   user before-action and before cover/tilt stages separated by waits; raw tilt
   enters the same tilt check. Pure state syncs, blocked
   plans and tolerance no-ops never stamp it: the manual-detection settle window
-  keys off `d` via `helper_ts_drive`, and a stamp from a non-driving write
+  keys off `d` (re-read live at decision time, `helper_ts_drive` is only the
+  fallback — Bug Pattern BF), and a stamp from a non-driving write
   reopens the #614 blind window (Bug Pattern AP). No branch writes `d` through
   `update_values` — it is owned entirely by `helper_update`.
 
