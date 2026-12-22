@@ -17,6 +17,7 @@ This comprehensive FAQ covers the most common questions about Cover Control Auto
    - [How do I retract my awning in the evening based on sun elevation?](#q-how-do-i-retract-my-awning-in-the-evening-based-on-sun-elevation)
 7. [Sun Shading & Sun Protection](#sun-shading--sun-protection)
    - [Why do the slats keep closing in the evening after the sun has left the azimuth range?](#q-why-do-the-slats-keep-closing-in-the-evening-after-the-sun-has-left-the-azimuth-range)
+   - [Why does my cover stay in the shading position after sun shading ends?](#q-why-does-my-cover-stay-in-the-shading-position-after-sun-shading-ends)
 8. [Ventilation & Contact Sensors](#ventilation--contact-sensors)
    - [Which window sensor has higher priority — opened or tilted?](#q-which-window-sensor-has-higher-priority--opened-or-tilted)
 9. [Manual Override & Detection](#manual-override--detection)
@@ -832,6 +833,46 @@ value_template: >-
 ```
 
 The tilt stages are skipped while the condition is false, so the slats keep their last angle. The shading remains logically active, so a recovery run (e.g. after a Home Assistant restart) re-applies the tilt calculated for the current elevation. Prefer the END-condition solution unless you explicitly want the slats to stay where they are.
+
+---
+
+### Q: Why does my cover stay in the shading position after sun shading ends?
+
+**A:** If you use an *"🔼 Additional Condition For Opening The Cover"*, check that one first: it is probably false at that moment. Since `2026.09.29 V2` ([#698](https://github.com/hvorragend/ha-blueprints/issues/698)) this condition is checked at **every** automatic movement toward the open position, not only at the morning opening. The return to the open position after a sun shading is such a movement ([#723](https://github.com/hvorragend/ha-blueprints/issues/723)).
+
+A typical setup: the condition is `zone.home below 1`, meant as "do not open the covers in the morning while somebody is at home". In the afternoon somebody is still at home, so the condition is still false when the shading ends.
+
+**What CCA does at the shading end while the condition is false:**
+- The shading ends internally: the status helper shows `"shd":0` and `"bas":"opn"`
+- No movement is sent, the cover stays where it is
+
+**How to recognize it:**
+- With *"🪟 Log decisions on the cover"* enabled, the cover's logbook says *"sun shading is over, but the additional opening condition holds the cover"*
+- In the trace of the `t_shading_end_execution` run, your condition shows up as failed in the step *"Shading end reconciliation: opening target allowed"*
+
+If the logbook line reads *"sun shading is over, but the cover stays where it is"* instead, the opening condition is not the reason. Check *"☀️ Stay shaded: Don't open cover when sun shading ends"*, an active Manual Override with *"🥵 Block automatic sun shading during Manual Override"* selected, and ⏸️ Force Pause.
+
+*"Independent Shading: Keep shading active while the temperature threshold is exceeded"* is a different mechanism: while that hold is active the shading does not end at all, so none of the logbook lines above appears.
+
+**Solution:** Let the condition itself say when it applies. To hold back only the morning opening, combine it with a time condition:
+
+```yaml
+Additional Condition For Opening The Cover:
+  condition: or
+  conditions:
+    - condition: numeric_state
+      entity_id: zone.home
+      below: 1
+    - condition: time
+      after: "10:00:00"
+```
+
+Before 10:00 the cover only opens while nobody is at home. From 10:00 on the condition is always true, so the shading end opens the cover again.
+
+**Things to keep in mind:**
+- Choose a time **after** your latest opening time (*"🔼 Time For Drive Up - Late"*). An opening trigger that fires after that time (for example a brightness or sun elevation threshold crossed late on a dark day) opens the cover as well
+- The condition turning true does not move the cover by itself. A cover that was held back in the morning stays closed until the next event that leads to the open position, such as a shading end or a window being closed after ventilation
+- Using `zone.home` as the **Resident Sensor** instead is not a substitute here. With *"🔼 Allow opening the cover when resident is still present"* unchecked, the shading end returns the cover to the **close** position while somebody is at home
 
 ---
 
