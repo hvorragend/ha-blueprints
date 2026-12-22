@@ -131,12 +131,220 @@ class TestNoBypassOfApplyTransition:
             "raw *tilt_move_action"
         )
 
-    def test_apply_transition_is_used_pervasively(self):
+    def test_apply_transition_is_expanded_exactly_twice(self):
+        """#717: every YAML alias is expanded into a full copy of the anchor body
+        before Home Assistant validates the action tree, and the shared transition
+        anchor is by far the largest body. One expansion per leaf (64 copies from
+        56 aliases - an alias inside a reused sequence multiplies) made the schema
+        validation of a single CCA automation take seconds on small hardware. The
+        leaves therefore only compute the transition and fall through to ONE
+        epilogue after the dispatch choose; the recovery gate (pre-dispatch, ends
+        in stop:) keeps the only other expansion."""
         text = BLUEPRINT_PATH.read_text(encoding="utf-8")
-        assert text.count("- *apply_transition") >= 40, (
-            "expected the leaf branches of the action tree to call "
-            "*apply_transition"
+        assert text.count("- *apply_transition") == 2, (
+            "apply_transition must be expanded exactly twice: once in the recovery "
+            "gate and once as the transition epilogue after the dispatch choose - "
+            "a leaf branch must not alias it (the epilogue persists for every leaf)"
         )
+
+        # What Home Assistant receives is the loaded tree, so count there as well:
+        # the YAML loader hands out the anchor as one shared object per alias.
+        actions = _load_blueprint_yaml()["actions"]
+        anchor = actions[0]["variables"]["apply_transition"]
+
+        def copies(node) -> int:
+            if node is anchor:
+                return 1
+            if isinstance(node, dict):
+                return sum(copies(v) for v in node.values())
+            if isinstance(node, list):
+                return sum(copies(v) for v in node)
+            return 0
+
+        assert copies(actions[1:]) == 2, (
+            "the executable action tree contains more copies of the apply_transition "
+            "body than the two aliases suggest - one of them sits inside a sequence "
+            "that is itself reused"
+        )
+
+
+def _dispatch_choose(actions: list) -> tuple[int, dict]:
+    for idx, step in enumerate(actions):
+        if isinstance(step, dict) and isinstance(step.get("choose"), list) and len(step["choose"]) > 5:
+            return idx, step
+    raise AssertionError("main dispatch choose not found")
+
+
+def _fall_out(seq: list, states: set, trail: tuple, stops: list) -> set:
+    """Walk EVERY path through a sequence. A state is 'update_values is defined on
+    this path'. Returns the states that fall out of the sequence; every stop: met
+    on the way is recorded as (trail, message, defined) and ends its path."""
+    for step in seq:
+        if not states:
+            return states
+        if not isinstance(step, dict):
+            continue
+        if "stop" in step:
+            stops.extend((trail, str(step["stop"]), defined) for defined in states)
+            return set()
+        variables = step.get("variables")
+        if isinstance(variables, dict) and "update_values" in variables:
+            states = {True}
+            continue
+        if isinstance(step.get("choose"), list):
+            out = set()
+            for branch in step["choose"]:
+                label = str(branch.get("alias", "?"))
+                out |= _fall_out(branch.get("sequence") or [], set(states), trail + (label,), stops)
+            if isinstance(step.get("default"), list):
+                out |= _fall_out(step["default"], set(states), trail + ("default",), stops)
+            else:
+                out |= states                       # no default: the choose is skipped
+            states = out
+        elif "if" in step:
+            out = _fall_out(step.get("then") or [], set(states), trail + ("then",), stops)
+            if "else" in step:
+                out |= _fall_out(step["else"], set(states), trail + ("else",), stops)
+            else:
+                out |= states
+            states = out
+        elif isinstance(step.get("repeat"), dict):
+            states = states | _fall_out(step["repeat"].get("sequence") or [], set(states),
+                                        trail + ("repeat",), stops)
+        elif isinstance(step.get("sequence"), list):
+            states = _fall_out(step["sequence"], states, trail + ("sequence",), stops)
+    return states
+
+
+class TestSingleTransitionEpilogue:
+    """#717: the dispatch leaves fall through to one shared *apply_transition
+    after the choose. The epilogue runs exactly for the paths that used to end in
+    a per-leaf *apply_transition: it is gated on `update_values is defined`, and
+    these tests pin that 'a leaf produced a transition' and 'update_values is
+    defined at the epilogue' are the same thing on every path."""
+
+    # Dispatch branches with a path that deliberately writes nothing and ends
+    # without a stop: nothing matched inside the handler. They were silent before
+    # the epilogue existed and stay silent (the helper's t stamp feeds stale_day).
+    SILENT_FALL_THROUGH = {
+        "Check for shading start",
+        "Check for shading end",
+        "Contact sensor state changed",
+        "Force function triggered",
+    }
+
+    def test_the_epilogue_is_the_last_step_and_gated_on_a_transition(self):
+        blueprint = _load_blueprint_yaml()
+        actions = blueprint["actions"]
+        idx, _ = _dispatch_choose(actions)
+        assert idx == len(actions) - 2, "exactly one step may follow the dispatch choose"
+        epilogue = actions[idx + 1]
+        assert epilogue["if"] == "{{ update_values is defined }}", (
+            "the epilogue must only run for a leaf that produced a transition - an "
+            "unconditional persist turns every silent path into a helper write"
+        )
+        assert epilogue["then"][0] is actions[0]["variables"]["apply_transition"], (
+            "the epilogue's first step must be the *apply_transition alias"
+        )
+
+    def test_the_user_actions_run_after_the_persist(self):
+        """The manual action and the override reset action used to follow the
+        per-leaf *apply_transition; the leaf now requests them through post_action
+        and the epilogue runs them after the anchor."""
+        blueprint = _load_blueprint_yaml()
+        actions = blueprint["actions"]
+        idx, dispatch = _dispatch_choose(actions)
+        post = actions[idx + 1]["then"][1]
+        assert "post_action" in str(post["if"])
+        inputs = [branch["sequence"][0]["default"] for branch in post["then"][0]["choose"]]
+        assert inputs == ["auto_manual_action", "auto_override_reset_action"]
+        requested = {s["variables"]["post_action"] for s in _walk(dispatch)
+                     if isinstance(s, dict) and isinstance(s.get("variables"), dict)
+                     and "post_action" in s["variables"]}
+        assert requested == {"manual", "override_reset"}
+        assert "auto_manual_action" not in str(dispatch), "the manual action must not run inside a leaf"
+
+    def test_no_leaf_stops_after_producing_a_transition(self):
+        blueprint = _load_blueprint_yaml()
+        _, dispatch = _dispatch_choose(blueprint["actions"])
+        stops: list = []
+        for branch in dispatch["choose"]:
+            _fall_out(branch.get("sequence") or [], {False}, (branch["alias"],), stops)
+        _fall_out(dispatch.get("default") or [], {False}, ("default",), stops)
+        lost = [(trail, message) for trail, message, defined in stops if defined]
+        assert lost == [], (
+            "a stop: after update_values discards the transition - set run_result "
+            f"instead and fall through to the epilogue: {lost}"
+        )
+
+    def test_the_exits_without_a_transition_are_the_known_three(self):
+        """The stops that remain inside the dispatch are the paths that
+        deliberately leave the helper untouched. Adding one is a design decision
+        (recovery.md: a new gate that can end a run needs the orphan audit)."""
+        blueprint = _load_blueprint_yaml()
+        _, dispatch = _dispatch_choose(blueprint["actions"])
+        stops = [str(s["stop"]) for s in _walk(dispatch) if isinstance(s, dict) and "stop" in s]
+        assert len(stops) == 3, stops
+        assert any(s.startswith("Shading start skipped: Pending trigger fired") for s in stops)
+        assert any(s.startswith("Disabled force (") for s in stops)
+        assert any(s.startswith("No operational branch matched") for s in stops)
+
+    def test_only_the_declared_branches_can_end_without_a_transition(self):
+        """Invariant 2 after #717: a branch that can fall out of the dispatch
+        without update_values skips the epilogue - no helper write, no drive. That
+        is only legitimate for the handlers listed above. A new leaf that forgets
+        update_values would be silently dropped; this test names it."""
+        blueprint = _load_blueprint_yaml()
+        _, dispatch = _dispatch_choose(blueprint["actions"])
+        silent = set()
+        for branch in dispatch["choose"]:
+            out = _fall_out(branch.get("sequence") or [], {False}, (branch["alias"],), [])
+            if False in out:
+                silent.add(branch["alias"])
+        assert silent == self.SILENT_FALL_THROUGH, (
+            "branches that can end without a transition changed: "
+            f"new {sorted(silent - self.SILENT_FALL_THROUGH)}, "
+            f"gone {sorted(self.SILENT_FALL_THROUGH - silent)}"
+        )
+
+    def test_nothing_before_the_dispatch_leaves_update_values_defined(self):
+        """The gate reads `update_values is defined` as 'a dispatch leaf produced a
+        transition'. A pre-dispatch step that defines it and lets the run continue
+        (the helper repair used to set `update_values: {}`) would make every silent
+        path write the helper. The recovery defines it too, but always stops."""
+        blueprint = _load_blueprint_yaml()
+        actions = blueprint["actions"]
+        idx, _ = _dispatch_choose(actions)
+        leaking = []
+        for position, step in enumerate(actions[1:idx], start=1):
+            if True in _fall_out([step], {False}, (), []):
+                leaking.append((position, step.get("alias")))
+        assert leaking == [], f"pre-dispatch steps that leave update_values defined: {leaking}"
+
+    def test_every_leaf_names_its_result(self):
+        """run_result replaces the former per-leaf stop: message - the trace
+        tools read it from the trace's changed_variables, so a leaf without one
+        shows up as an anonymous 'entered' run."""
+        blueprint = _load_blueprint_yaml()
+        _, dispatch = _dispatch_choose(blueprint["actions"])
+        # Keyed by object identity: an aliased sub-tree (*shading_start_retry)
+        # is one definition expanded twice, not a duplicate message.
+        results = {id(s): s["variables"]["run_result"] for s in _walk(dispatch)
+                   if isinstance(s, dict) and isinstance(s.get("variables"), dict)
+                   and "run_result" in s["variables"]}
+        assert len(results) >= 45, len(results)
+        messages = list(results.values())
+        assert len(messages) == len(set(messages)), "run_result messages must be unique"
+
+
+def _walk(node):
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _walk(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk(item)
 
 
 class TestApplyTransitionAnchorShape:
