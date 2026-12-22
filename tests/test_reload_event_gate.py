@@ -2,7 +2,7 @@
 The reload event must not cost a full run on every instance (#717).
 
 Home Assistant fires `automation_reloaded` at EVERY automation whenever ANY
-automation is saved or reloaded. Until CCA 2026.12.16 each instance answered with
+automation is saved or reloaded. Until CCA 2026.12.22 each instance answered with
 a complete run - the top-level variables, the anchor definitions, every
 pre-dispatch step - that ended in "Reload event ignored". With 20 instances that
 was roughly 8 s of event-loop time on a Home Assistant Green after every save of

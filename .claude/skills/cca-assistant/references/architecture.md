@@ -109,7 +109,7 @@ sequence:
 #     - the user's manual / override-reset action, when post_action says so
 ```
 
-**The transition epilogue (CCA 2026.12.16, #717).** `*apply_transition` exists
+**The transition epilogue (CCA 2026.12.22, #717).** `*apply_transition` exists
 once for the whole dispatch, not once per leaf. A YAML alias is expanded into a
 full copy of the anchor body before Home Assistant validates the action tree,
 and it validates the tree of EVERY automation on every reload - including the

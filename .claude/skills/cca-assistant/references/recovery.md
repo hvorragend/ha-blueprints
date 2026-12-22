@@ -381,7 +381,7 @@ trigger.
 **The event reaches every automation, on every save of any automation** — the UI save
 reloads by id, so only the saved automation is re-created, but HA validates the whole
 automation domain for it and the event it fires afterwards carries no id. An instance that was not saved has nothing to catch up, and since CCA
-2026.12.16 (#717) the **global trigger gate** drops its run before the actions: a full run
+2026.12.22 (#717) the **global trigger gate** drops its run before the actions: a full run
 per instance per save (top-level variables, anchor definitions, every pre-dispatch step)
 was ~0.4 s each on an HA Green. The arm passes the event when
 
