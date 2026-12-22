@@ -621,6 +621,10 @@ class TestRecoveredBase:
     def _run(self, **over):
         base = dict(
             is_time_control_disabled=False,
+            is_brightness_enabled=False,
+            is_sun_elevation_enabled=False,
+            environment_allows_opening=True,
+            environment_allows_closing=True,
             is_down_enabled=True,
             is_up_enabled=True,
             is_evening_phase=False,
@@ -673,8 +677,43 @@ class TestRecoveredBase:
         the helper base is the only truth left."""
         assert self._run(helper_state_base="cls") == "cls"
 
-    def test_time_control_disabled_keeps_the_helper_base(self):
+    def test_time_control_disabled_without_environment_keeps_the_helper_base(self):
+        """No time axis and no brightness/sun feature: nothing to re-derive from
+        (both environment projections render 'true' then)."""
         assert self._run(is_time_control_disabled=True, is_evening_phase=True, helper_state_base="opn") == "opn"
+
+    # --- #745: without time control the environment thresholds ARE the schedule ---
+    def _env(self, opening, closing, base, **over):
+        return self._run(is_time_control_disabled=True, is_sun_elevation_enabled=True,
+                         environment_allows_opening=opening,
+                         environment_allows_closing=closing,
+                         helper_state_base=base, **over)
+
+    def test_time_control_disabled_catches_up_a_swallowed_environment_closing(self):
+        """#745: HA was down while the sun crossed sun_elevation_down. The closing
+        trigger's template is already true at attach and never fires; the reading
+        below the closing threshold is unambiguous."""
+        assert self._env(opening=False, closing=True, base="opn") == "cls"
+
+    def test_time_control_disabled_catches_up_a_swallowed_environment_opening(self):
+        assert self._env(opening=True, closing=False, base="cls") == "opn"
+
+    @pytest.mark.parametrize("base", ["opn", "cls"])
+    def test_a_reading_inside_the_band_keeps_the_helper_base(self, base):
+        """Between the closing and the opening threshold the last crossing decides -
+        and only the helper remembers it (R5)."""
+        assert self._env(opening=False, closing=False, base=base) == base
+
+    @pytest.mark.parametrize("base", ["opn", "cls"])
+    def test_contradicting_sensors_keep_the_helper_base(self, base):
+        """OR operator with brightness saying 'open' and the sun saying 'close' (or a
+        feature enabled without its sensor): no unambiguous verdict, no guess."""
+        assert self._env(opening=True, closing=True, base=base) == base
+
+    def test_brightness_alone_counts_as_an_environment_schedule(self):
+        assert self._run(is_time_control_disabled=True, is_brightness_enabled=True,
+                         environment_allows_opening=False, environment_allows_closing=True,
+                         helper_state_base="opn") == "cls"
 
     def test_the_evening_flip_no_longer_needs_the_closing_feature(self):
         """#673 mirror: the schedule (not the feature switch) owns the base state;

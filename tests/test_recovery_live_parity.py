@@ -441,6 +441,59 @@ class TestEnvironmentParity:
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# #745: time control disabled - the environment thresholds are the schedule
+# ════════════════════════════════════════════════════════════════════════════
+class TestIssue745EnvironmentOnlySchedule:
+    """Sun elevation fixed, up 0 deg / down -2 deg, no time windows. HA was down
+    while the sun crossed -2 deg; t_close_5 was already true at attach."""
+
+    def _s(self, elevation, **over):
+        base = dict(is_time_control_disabled=True, is_time_field_enabled=False,
+                    is_opening_phase=False, is_daytime_phase=True,
+                    is_closing_phase=False, is_evening_phase=False,
+                    is_brightness_enabled=False, is_sun_elevation_enabled=True,
+                    default_sun_sensor="sun.sun", current_sun_elevation=elevation,
+                    sun_elevation_down_current=-2.0, sun_elevation_up_current=0.0,
+                    automation_resumed=True, is_restart_run=True)
+        base.update(over)
+        return scenario(**base)
+
+    def test_the_restart_after_sunset_matches_the_swallowed_closing(self):
+        live, recovery = assert_paired(self._s(-2.41))
+        assert live["moves"] and live["target"] == 0
+        assert recovery["new_base"] == "cls"
+        assert recovery["final"]["bas"] == "cls" and recovery["final"]["ts_cls"] == "now"
+
+    def test_a_reading_inside_the_band_is_not_a_closing(self):
+        recovery = run_recovery(self._s(-1.02))
+        assert recovery["new_base"] == "opn" and recovery["moves"] is False
+
+    def test_daylight_leaves_the_open_cover_alone(self):
+        recovery = run_recovery(self._s(12.0))
+        assert recovery["new_base"] == "opn" and recovery["moves"] is False
+
+    def test_the_restart_after_sunrise_matches_the_swallowed_opening(self):
+        s = self._s(3.0, helper={"bas": "cls"}, current_position=0)
+        live, recovery = assert_paired(s, "opening")
+        assert live["moves"] and live["target"] == 100
+        assert recovery["new_base"] == "opn"
+
+    def test_a_dark_restart_leaves_the_closed_cover_alone(self):
+        recovery = run_recovery(self._s(-20.0, helper={"bas": "cls"}, current_position=0))
+        assert recovery["new_base"] == "cls" and recovery["moves"] is False
+
+    def test_an_unavailable_sun_sensor_keeps_the_helper_base(self):
+        recovery = run_recovery(self._s(None))
+        assert recovery["new_base"] == "opn" and recovery["moves"] is False
+
+    def test_the_closing_follows_the_catch_up_setting(self):
+        """Hygiene-only runs (catch-up off, or 'outage' on a restart) still do
+        not move the cover - and do not flip the base either."""
+        recovery = run_recovery(self._s(-2.41, recovery_catch_up=False))
+        assert recovery["new_base"] == "opn" and recovery["moves"] is False
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # Manual override: direction-specific parity for caught-up transitions
 # ════════════════════════════════════════════════════════════════════════════
 class TestManualOverrideParity:

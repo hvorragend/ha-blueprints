@@ -71,10 +71,14 @@ no environment gate in the normal flow at night either), and the flip-direction
 condition (`recovery_catch_up and recovered_base == … and helper base != …`).
 
 **Why the flip may consume `schedule_ok` verbatim:** `recovered_base == 'opn'`
-implies `is_daytime_phase` and (phases are disjoint) `not is_evening_phase`, and
-a flip never happens with `is_time_control_disabled` — under those implications
-the projection reduces to the direction's late-or-environment gate.
-`TestEnvironmentGatesTheCaughtUpBaseFlip` pins the reduction.
+implies `is_daytime_phase` and (phases are disjoint) `not is_evening_phase` —
+under those implications the projection reduces to the direction's
+late-or-environment gate. `TestEnvironmentGatesTheCaughtUpBaseFlip` pins the
+reduction. With `is_time_control_disabled` the projection is constantly true
+(live relies on the environment trigger itself), so `recovered_base` carries the
+environment verdict there: it only leaves the helper base when exactly one of
+`environment_allows_closing` / `environment_allows_opening` holds (#745,
+`TestIssue745EnvironmentOnlySchedule`).
 
 **The ventilation condition.** The cascade cannot evaluate `!input`, so the
 recovery evaluates the anchored node **once, before the flip** (a `choose:`
@@ -176,7 +180,7 @@ discover a reset moment that was missed entirely, #655),
 | R2 | `manual_holds_reposition`: a recovery run **without** a base transition does not drive over `man == 1` | There is no live event to compare — nothing happened; a pure re-position is recovery-only motion, and driving over a recorded intervention without a caught-up event would *fight* the user. Caught-up transitions apply their direction-specific manual option; lockout remains the safety exception. | `TestRecoveryDrive::test_a_manual_override_holds_a_pure_reposition` / `TestManualOverrideParity` / `TestForceAndPauseParity` |
 | R3 | A caught-up base flip reconciles the **current effective overlay target**, even when the corresponding live opening/closing leaf would only persist `bas` and leave actuation to the overlay's owning event | Recovery cannot assume that the owner event (window, resident, force) ran during the outage. Deterministically driving the present cascade repairs the same system target without guessing branch ownership. Examples: full-window lockout away from its target, a resident-blocked opening whose target remains `cls`, and an active force target. The missed event's Manual option remains authoritative (opening for a caught-up opening, closing for a caught-up closing); the projected target does not silently add another Manual option. Force/Pause and target-specific additional conditions still apply. | `TestWindowParity::test_open_window_away_from_lockout_position_is_reconciled`, `TestOpeningParity::test_a_resident_blocked_opening_does_not_become_a_closing_drive`, `TestForceAndPauseParity::test_a_caught_up_closing_does_not_execute_a_conflicting_force_target` |
 | R4 | `win` is persisted as the live sensor reading; C-A's `'opn'` stamp for a tilted window with the lockout option is not replicated | The helper's `win` is the Tier-2 fallback truth for the next outage; the contact handler — the normal owner of persisted window state — writes sensor truth, and the next contact event re-syncs live to it anyway. The no-movement outcome is identical (the hold). Narrow scope: tilted + option + caught-up closing only. | `TestWindowParity::test_tilted_lockout_option_holds_both_paths` (outcome parity; `win` declared hygiene) |
-| R5 | Shading and transient environment crossings are **re-evaluated, not replayed**; `is_time_control_disabled` has no base flip | `recovered_pending` arms from current conditions and the execution flow (whose entry gates evaluate the shading conditions/overrides) moves; a crossing that un-crossed is not warranted *now*; a pure-environment schedule has no time axis to re-derive and the current reading sits inside the hysteresis band. | `TestRecoveredPending`, `TestEnvironmentGatesTheCaughtUpBaseFlip`, `TestRecoveredBase` |
+| R5 | Shading and transient environment crossings are **re-evaluated, not replayed**; with `is_time_control_disabled` a reading **inside the threshold band** (or contradicting sensors) has no base flip | `recovered_pending` arms from current conditions and the execution flow (whose entry gates evaluate the shading conditions/overrides) moves; a crossing that un-crossed is not warranted *now*; inside the band of a pure-environment schedule the last crossing decides and only the helper remembers it. A reading beyond one threshold is unambiguous and IS caught up (#745) — the former "no base flip at all" stranded a closing swallowed by a restart at sunset. | `TestRecoveredPending`, `TestEnvironmentGatesTheCaughtUpBaseFlip`, `TestRecoveredBase`, `TestIssue745EnvironmentOnlySchedule` |
 
 Former deviations now **eliminated**: the caught-up closing's
 `auto_ventilate_condition` bypass (evaluated via the anchored node + scoped

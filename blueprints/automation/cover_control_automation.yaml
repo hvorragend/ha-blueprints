@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.12.22
+    **Version**: 2026.12.22 V2
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -2745,7 +2745,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.12.22"
+  version: "2026.12.22 V2"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -6164,8 +6164,15 @@ actions:
           # matching feature unchecked (#673). caught_up_opening_hold, the vnt
           # clause of caught_up_closing_hold and the closing_target_owned term
           # of the recovery drive keep the movements with their features.
+          # Without time control the brightness/sun thresholds are the whole
+          # schedule: an unambiguous reading re-derives the base, a reading
+          # inside the band (or contradicting sensors) keeps the helper (#745).
           recovered_base: >-
-            {% if is_time_control_disabled %}{{ helper_state_base }}
+            {% if is_time_control_disabled %}
+              {%- set env = is_brightness_enabled or is_sun_elevation_enabled -%}
+              {%- if env and environment_allows_closing and not environment_allows_opening -%}cls
+              {%- elif env and environment_allows_opening and not environment_allows_closing -%}opn
+              {%- else -%}{{ helper_state_base }}{%- endif -%}
             {% elif is_evening_phase %}cls
             {% elif is_daytime_phase %}opn
             {% elif (is_time_field_enabled and now() < today_at(time_up_early_today)) or

@@ -182,6 +182,7 @@ While a required entity (the cover, the status helper, a position sensor, a wind
 ### What "catching up" does
 
 - A missed scheduled/calendar **opening or closing** is performed — but only if the **additional opening/closing condition** for that direction still allows it (see below). This includes the night: between midnight and the opening time, "closed" counts as the scheduled state (the previous evening continued) — a restart at 2 am after a swallowed evening closing closes the cover instead of opening it.
+- With **⏲️ Time Control unchecked** the brightness / sun elevation thresholds are the whole schedule, so they are what gets caught up: a reading clearly beyond the closing threshold closes, one clearly beyond the opening threshold opens. A reading **between** the two thresholds changes nothing — there the last crossing decides, and CCA keeps the state it had.
 - The **sun-shading conditions** are re-evaluated: if shading is due now, it starts; if it is over, it ends.
 - A **force function** switched on or off during the outage is applied.
 - **Lockout, ventilation and privacy closing** are applied from the current window and presence state.
