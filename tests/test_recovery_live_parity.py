@@ -1752,3 +1752,128 @@ class TestIssue698ClosingConditionRefused:
         gates = _action_var("base_gates")
         for direction in ("opening", "closing"):
             assert set(gates[direction]) == {"override_ok", "once_ok", "schedule_ok"}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# #734: a stale shading-start pending was deferring an opening. The recovery
+# clears it (hygiene is never gated on the catch-up opt-in), but clearing it
+# must not drop the held-back open drive the way the shading execution's abort
+# reconciles it. Without this the cover stayed at the manual position all day
+# because `bas` already read 'opn' and no opening trigger fires again.
+# ════════════════════════════════════════════════════════════════════════════
+class TestIssue734StaleDeferredOpening:
+    """Manual-override reset at 81 % with shading start plausible: the reset
+    defers its opening to the shade-start pending. The pending only retries,
+    and a restart clears it as stale on a hygiene-only run. The open target
+    must still be reconciled."""
+
+    MORNING_TS = int(NOW_TS - 8 * 3600)
+    MANUAL_TS = int(NOW_TS - 2 * 3600)
+
+    def _day(self, **over):
+        base = dict(
+            brightness="5000",
+            is_opening_phase=False,
+            is_daytime_phase=True,
+            is_closing_phase=False,
+            is_evening_phase=False,
+            is_time_up_late=False,
+            helper_ts_open=self.MORNING_TS,
+            helper_ts_man=self.MANUAL_TS,
+            current_position=81,
+        )
+        base.update(over)
+        return scenario(**base)
+
+    def test_the_reset_defers_the_open_drive_to_the_armed_pending(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "non", "man": 1},
+            override_expired=True,
+            manual_reset_event=True,
+            is_manual_reset_recovery_enabled=True,
+            shading_start_warranted=True,
+        )
+        reset = run_recovery(s, trigger_id="t_reset_timeout")
+        assert reset["state"] == "opn"
+        assert reset["moves"] is False
+        assert reset["final"]["pnd"] == "beg"
+        assert reset["final"]["ts_due"] == int(NOW_TS) + s["shading_waitingtime_start"]
+        assert reset["final"]["bas"] == "opn"
+
+    def test_clearing_the_stale_pending_reconciles_the_open_target(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["final"]["ts_due"] == 0
+        assert recovered["state"] == "opn"
+        assert recovered["moves"] is True
+        assert recovered["target"] == 100
+        assert recovered["action_set"] == "up"
+
+    def test_the_cleared_pending_moves_nothing_when_the_cover_is_already_open(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            current_position=100,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is False
+
+    def test_a_live_manual_override_still_holds_the_cleared_pending(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 1},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is False
+
+    def test_hygiene_only_clears_even_a_still_warranted_start_and_reconciles_open(self):
+        # Arming a fresh pending is a catch-up (gated on recovery_catch_up), so a
+        # hygiene-only run clears the dead pending without re-arming it - and the
+        # released opening is driven open instead of waiting for a trigger that will
+        # not fire again (latching start conditions produce no new edge).
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is True and recovered["target"] == 100
+
+    def test_a_caught_up_recovery_re_arms_a_warranted_start_instead_of_driving(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=True,
+            shading_start_warranted=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "beg"
+        assert recovered["final"]["ts_due"] == int(NOW_TS) + s["shading_waitingtime_start"]
+        assert recovered["moves"] is False

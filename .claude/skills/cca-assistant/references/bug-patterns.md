@@ -1416,3 +1416,42 @@ Tests: `tests/test_apply_transition_architecture.py::TestPostDelayLiveForceGate`
 `::TestNothingWouldHaveMoved::test_a_travelling_cover_is_never_already_there`.
 
 ---
+
+### Bug Pattern BE: The recovery cleared a stale deferred shading-start pending without the opening it was holding back (Issue #734)
+
+**Symptom:** After a Manual Override reset with `auto_recover_after_manual_reset`
+enabled, the cover stays at the manual position (e.g. 81 %) all day. The reset run
+logs `opening deferred to shading` (`will_drive: false`, `defer_to_shading`) and arms
+`pnd: 'beg'`. The shading start never validates (indoor temperature stays between
+`shading_min_temperatur1` and threshold + hysteresis), so the pending retries every
+`shading_waitingtime_start` until its `shading_start_max_duration` budget is spent. A
+Home Assistant restart or automation resume before the abort execution fires runs the
+recovery as `hygiene only, no catch-up`, clears the now-stale pending
+(`pnd beg->non (stale cleared)`) with `will_drive false`. The helper already says
+`bas: 'opn'`, so no opening trigger fires again and nothing drives the cover open.
+
+**Cause:** Clearing a stale pending (`pending_is_stale` → `recovered_pending: 'non'`)
+is hygiene and deliberately not gated on `recovery_catch_up` (the cleanup must always
+run), but `will_drive` was. The pending that the earlier recovery handed the movement
+to can no longer deliver its abort reconciliation: `t_shading_start_execution` only
+fires on a false→true edge and `ts.due` is already past. So the held-back opening was
+silently dropped. Same family as Bug Pattern AY/AZ (the abort reconciles the open
+target) and AG/AB (a handoff must be deliverable).
+
+**Fix:** `stale_opening_handoff` (`pending_is_stale and helper_state_pending == 'beg'
+and recovered_pending == 'non' and recovered_state == 'opn' and not stale_day and
+not lockout_blocks_shading`) joins `will_drive` as an alternative to
+`recovery_catch_up`: a cleared stale start pending reconciles the held-back open
+target behind every normal recovery gate (pause, force, manual override, ownership,
+the user's opening condition still apply) even on an otherwise hygiene-only run. If
+the stale pending is re-armed (`recovered_pending == 'beg'`, catch-up on and shading
+still warranted) or the target is not `opn`, behaviour is unchanged. The trace line
+drops the `hygiene only, no catch-up` tag and notes
+`held-back opening reconciled after stale shading pending` in that case.
+
+**Rule:** Deleting a pending must preserve any movement the pending was standing in
+for. The shading abort has done that since Bug Pattern AY; the recovery's stale-pending
+cleanup must too. A dead pending may not be the only record of an already-authorized
+drive. Tests: `tests/test_recovery_live_parity.py::TestIssue734StaleDeferredOpening`.
+
+---

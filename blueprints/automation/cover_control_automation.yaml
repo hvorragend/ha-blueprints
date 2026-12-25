@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.12.22 V2
+    **Version**: 2026.12.25
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -199,8 +199,9 @@ blueprint:
             Independent of this setting, CCA always cleans up its status helper when it comes
             back: a sun shading left over from an earlier day, a waiting period that can no
             longer run, an override reset that came due in the meantime, and a force function
-            whose switch dropped out are corrected. That never moves the cover — it only stops
-            the automation from acting on an outdated status later on.
+            whose switch dropped out are corrected. That never moves the cover — except when
+            it clears a dead shading-start waiting period that had been holding an opening
+            back: that opening is completed, because the waiting period can never run again.
 
 
             📖 More details in the [CCA Handbook](https://hvorragend.github.io/ha-blueprints/handbook/features#enable_recovery).
@@ -2745,7 +2746,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.12.22 V2"
+  version: "2026.12.25"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -6357,6 +6358,14 @@ actions:
               defer_to_shading_end: >-
                 {{ recovered_pending == 'end' and recovered_state == 'shd' and
                    live_force == 'non' }}
+              # A stale start pending this run clears may be what an opening deferral
+              # waited on (defer_to_shading / opening handler handoff). Its execution
+              # trigger can never fire again, so reconcile the held-back open target
+              # here - even on a hygiene-only run (Bug Pattern BE, #734).
+              stale_opening_handoff: >-
+                {{ pending_is_stale and helper_state_pending == 'beg' and
+                   recovered_pending == 'non' and recovered_state == 'opn' and
+                   not stale_day and not lockout_blocks_shading }}
               # From the shared reconciler projection, so the shading target honours the alternate depth
               target_position: "{{ state_targets[recovered_state].target | int }}"
               target_tilt_position: "{{ state_targets[recovered_state].target_tilt | int }}"
@@ -6467,7 +6476,8 @@ actions:
               log_extra: >-
                 {%- set ns = namespace(tags=[], notes=[]) -%}
                 {%- for flag, tag in [
-                      (not recovery_catch_up, 'hygiene only, no catch-up'),
+                      (not recovery_catch_up and not (stale_opening_handoff | default(false)),
+                       'hygiene only, no catch-up'),
                       (instance_activated, 'instance activated'),
                       (automation_resumed, 'automation resumed'),
                       (is_restart_run, 'restart'),
@@ -6480,6 +6490,8 @@ actions:
                       (override_expired, 'expired manual override cleared'),
                       (defer_to_shading, 'opening deferred to shading'),
                       (defer_to_shading_end, 'shading drive withheld (end pending armed)'),
+                      (stale_opening_handoff | default(false),
+                       'held-back opening reconciled after stale shading pending'),
                       (caught_up_closing_hold, 'drive withheld (closing hold)'),
                       (caught_up_opening_hold, 'drive withheld (morning opening disabled)'),
                       (not transition_manual_allows, 'drive withheld (manual override)'),
@@ -6505,9 +6517,12 @@ actions:
                 state {{ recovered_state }}, target {{ target_position }}{{ hold_notes }}
           - variables:
               # THE catch-up gate. Everything above is hygiene (it only prevents a wrong
-              # movement); driving the cover is the only part that causes one
+              # movement); driving the cover is the only part that causes one. A stale
+              # start pending that cleared a held-back opening is exempt: that drive was
+              # already decided (defer_to_shading) and the pending can no longer deliver it
               will_drive: >-
-                {{ recovery_catch_up and not is_paused and recovery_allowed and
+                {{ (recovery_catch_up or stale_opening_handoff | default(false)) and
+                   not is_paused and recovery_allowed and
                    not caught_up_closing_hold and not caught_up_opening_hold and
                    not closing_ownership_hold and not opening_ownership_hold and
                    transition_manual_allows and
