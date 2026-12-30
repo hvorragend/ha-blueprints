@@ -170,6 +170,8 @@ Can be used to recognise manual control. Please round up a little and do not adj
 
 Exception: moving the cover clearly away from the position CCA is driving it to is recognized as manual intervention even within this time. A deviation of up to the [Position Tolerance](#position_tolerance) (at least 2 %) is ignored. This exception does not apply while "Use custom actions only" is enabled.
 
+Within this time CCA also does not rely on the reported position: a new movement is sent even if the cover still reports the target position, because some covers report their position late.
+
 ---
 
 [⬅️ Handbook index](index) · Previous: [⚙️ Features & Modes](features) · Next: [⏰ Time & Calendar Control](time)

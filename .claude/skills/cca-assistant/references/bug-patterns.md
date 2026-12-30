@@ -1,4 +1,4 @@
-# CCA Known Bug Patterns (A–BJ, with cause and fix)
+# CCA Known Bug Patterns (A–BK, with cause and fix)
 
 The regression catalog. Most patterns are pinned by tests, but the *rules*
 derived from them apply to new code. Read the matching pattern before changing
@@ -1646,5 +1646,33 @@ The harness hid this race rather than exposing it once it stepped in 20 s (`6587
 **Rule:** Same family as Pattern AQ, BD and BH: under `mode: queued`, a comparison with something
 an earlier run writes needs a live read at the point of use.
 Tests: `tests/test_manual_detection_drive_window.py::TestQueuedManualRunReadsTheStampsLive`.
+
+---
+
+### Bug Pattern BK: A position reported from before CCA's own drive confirmed the next target (Issue #740)
+
+**Symptom:** Force Close on, off again 4 s later, `slide_local` cover (polled). CCA sent
+`close_cover`; the force-disabled run found the return target "already reached", sent nothing,
+and the cover closed and stayed closed while the helper said `frc: non`, `bas: opn`.
+
+**Root Cause:** Pattern BD made the actuation layer distrust the position of a cover that
+reports `opening`/`closing`. A polled or laggy integration reports neither for several seconds
+after the command: state `open`, position 100, exactly what it reported before the drive.
+`drive_required` compared the next target against that number.
+
+**Fix:** `position_unconfirmed` in `apply_transition`: true within `drive_time` after the last
+dispatched drive (`d`, read live from the helper — the dispatching run may have ended while
+this one queued). It joins `cover_in_motion` in `drive_required` and in the two movement-stage
+guards. The cover logbook treats it as movement only when `drive_required` holds, so a suppressed
+drive onto the held position stays a non-event.
+
+**Trade-off:** two plans with the same position target inside `drive_time` both dispatch
+(measured in the harness: one extra `open_cover` in 17 households — a brightness opening
+queued behind the time opening). The command is idempotent for the cover; the before/after
+actions run twice. Keyed off `d`, not `t`: a pure state sync does not open the window.
+
+**Rule:** A position is evidence for "already there" only if it can postdate CCA's last
+command. Tests: `tests/test_apply_transition_architecture.py::TestPositionUnconfirmedAfterOwnDrive`,
+`tests/test_cover_logbook.py::TestNothingWouldHaveMoved::test_an_unconfirmed_position_counts_only_for_a_required_drive`.
 
 ---

@@ -1,5 +1,9 @@
 **Note:** Previous changes are archived here: [CHANGELOG_OLD.md](https://hvorragend.github.io/ha-blueprints/CHANGELOG_OLD).
 
+# CCA 2026.12.30 V3
+
+- 🐛 **Fix:** A cover that reports its position **late** no longer stays where the previous command sent it ([#740](https://github.com/hvorragend/ha-blueprints/issues/740)). Report: Force Close switched on and off again within a few seconds, with a cover whose integration is polled. CCA sent the close command, and when the force ended the cover still reported "open, 100 %" — CCA took the return position for reached, sent nothing, and the cover closed and stayed closed. Within the ⏲️ *Cover Drive Time* after its own last movement CCA now sends the next movement even if the reported position already matches the target. Side effect: two automatic movements to the same position within that time (for example a time and a brightness opening in the same minute) now send the command twice, including the additional actions configured for it
+
 # CCA 2026.12.30 V2
 
 - 🐛 **Fix:** A resident coming home no longer lowers an **open** cover to the 💨 ventilation position just because the window is tilted ([#746](https://github.com/hvorragend/ha-blueprints/issues/746)). Report: bedroom cover fully open, window tilted, the presence sensor switches on — and the cover moved down to 25 %, although *"Lower cover to ventilation position when window tilts and cover is above"* was not selected. The same arrival with a closed window did not move the cover at all, and tilting the window while the resident was already present did not either. The arrival now follows the same rule: it lowers the cover onto the ventilation position only if that option is selected, or if it would otherwise close the cover for privacy (*Closing enabled* in the resident settings, 🔽 Evening Closing checked and the *Additional Condition For Closing The Cover* fulfilled). A cover below the ventilation position is still raised to it
