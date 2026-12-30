@@ -367,7 +367,8 @@ def _report(state: str, pos, at: int, source: str = "current_position_attr") -> 
 def _scenario(from_state, from_pos, to_state, to_pos, *, live="open", target_state="cls",
               tolerance=0, report_at=DRIVE_TS + 40, drive_ts=DRIVE_TS, write_ts=None,
               source="current_position_attr", trigger_id="t_manual_position",
-              now_ts=NOW_TS, custom_only=False) -> dict:
+              now_ts=NOW_TS, custom_only=False, live_drive_ts=None,
+              live_write_ts=None) -> dict:
     attr = "position" if source == "position_attr" else "current_position"
     return {
         "trigger": {
@@ -386,6 +387,9 @@ def _scenario(from_state, from_pos, to_state, to_pos, *, live="open", target_sta
         "effective_state": target_state,
         "helper_ts_drive": drive_ts,
         "helper_ts_write": drive_ts if write_ts is None else write_ts,
+        "live_helper_ts_drive": drive_ts if live_drive_ts is None else live_drive_ts,
+        "live_helper_ts_write": (drive_ts if write_ts is None else write_ts)
+                                if live_write_ts is None else live_write_ts,
         "drive_time": 90,
         "in_reset_override_position": False,
         "helper_state_manual": False,
@@ -548,3 +552,93 @@ class TestCounterMoveInsideDriveWindow:
         scenario = _scenario("opening", 2, "open", 98)
         scenario["trigger"] = {"id": "t_open_1"}
         assert not _contradicted(scenario)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #743 / Bug Pattern BJ: a manual run queues behind the drive that caused its
+# trigger. Its helper snapshot predates that drive's stamp; the stamps are
+# re-read when the run executes.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _live_stamps(live, snapshot_d=111, snapshot_t=222, helper=HELPER_ENTITY) -> dict:
+    step = _walk(BP, lambda n: isinstance(n, dict) and "live_helper_stamps" in n)
+    assert "drive_contradicted" in step, "the stamps must sit next to their consumer"
+    keys = list(step)
+    assert keys.index("live_helper_stamps") < keys.index("live_helper_ts_drive") \
+        < keys.index("drive_contradicted"), "HA renders variables top to bottom"
+    env = _make_env({HELPER_ENTITY: live})
+    env.filters["from_json"] = lambda v, default=None: _from_json(v, default)
+    env.filters["int"] = lambda v, default=0: _int(v, default)
+    stamps = ast.literal_eval(env.from_string(step["live_helper_stamps"]).render(
+        cover_status_helper=helper, invalid_states=INVALID_STATES,
+        helper_ts_drive=snapshot_d, helper_ts_write=snapshot_t).strip())
+    for key, name in (("d", "live_helper_ts_drive"), ("t", "live_helper_ts_write")):
+        assert env.from_string(step[name]).render(live_helper_stamps=stamps).strip() == str(stamps[key])
+    return stamps
+
+
+def _from_json(value, default):
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class TestQueuedManualRunReadsTheStampsLive:
+    OLD_DRIVE = NOW_TS - 6 * 3600   # the snapshot: this morning's opening
+    OWN_DRIVE = NOW_TS - 1          # stamped by the run this one queued behind
+
+    def test_stamps_come_from_the_stored_helper(self):
+        assert _live_stamps(json.dumps(dict(CURRENT_HELPER, d=500, t=600))) == {"d": 500, "t": 600}
+
+    @pytest.mark.parametrize("live", [
+        "unavailable", "unknown", "", "not json", "5",
+        json.dumps({k: v for k, v in CURRENT_HELPER.items() if k not in ("d", "t")}),
+    ])
+    def test_an_unusable_helper_falls_back_to_the_snapshot(self, live):
+        assert _live_stamps(live) == {"d": 111, "t": 222}
+
+    def test_without_a_helper(self):
+        assert _live_stamps("unknown", helper=[]) == {"d": 111, "t": 222}
+
+    def _own_travel(self, **overrides):
+        """CCA closes from open: the report that fires the trigger (100 -> 0)
+        predates the drive stamp; the snapshot still targets 'open'."""
+        return _scenario("closing", 100, "closed", 0, live="closed", target_state="opn",
+                         drive_ts=self.OLD_DRIVE, report_at=NOW_TS - 60, **overrides)
+
+    def test_the_snapshot_alone_reports_the_own_drive(self):
+        """The reported race: without the live stamps the branch passes."""
+        assert _branch_passes(self._own_travel())
+
+    def test_own_drive_finished_while_queued_is_not_manual(self):
+        assert not _branch_passes(self._own_travel(live_drive_ts=self.OWN_DRIVE,
+                                                   live_write_ts=self.OWN_DRIVE))
+
+    def test_own_tilt_travel_finished_while_queued_is_not_manual(self):
+        scenario = self._own_travel(live_drive_ts=self.OWN_DRIVE, live_write_ts=self.OWN_DRIVE,
+                                    trigger_id="t_manual_tilt")
+        scenario["trigger"]["from_state"]["attributes"]["current_tilt_position"] = 100
+        scenario["trigger"]["to_state"]["attributes"]["current_tilt_position"] = 0
+        assert not _branch_passes(scenario)
+        scenario["live_helper_ts_drive"] = scenario["live_helper_ts_write"] = self.OLD_DRIVE
+        assert _branch_passes(scenario), "a tilt change long after the last drive is manual"
+
+    def test_a_state_write_while_queued_keeps_the_suppression(self):
+        """Pattern BE: a write since the drive may have moved the target."""
+        assert not _branch_passes(_scenario("opening", 2, "open", 98, live_write_ts=DRIVE_TS + 20))
+
+    def test_no_consumer_reads_the_snapshot_stamps(self):
+        template = _drive_contradicted_template()
+        assert not re.search(r"(?<!live_)helper_ts_(drive|write)", template)
+        settle = next(str(c) for c in _find_branch_by_alias(MANUAL_BRANCH_ALIAS)["conditions"]
+                      if "drive_time" in str(c))
+        assert not re.search(r"(?<!live_)helper_ts_drive", settle)

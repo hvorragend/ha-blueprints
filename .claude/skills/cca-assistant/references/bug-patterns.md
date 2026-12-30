@@ -1,4 +1,4 @@
-# CCA Known Bug Patterns (A–BH, with cause and fix)
+# CCA Known Bug Patterns (A–BJ, with cause and fix)
 
 The regression catalog. Most patterns are pinned by tests, but the *rules*
 derived from them apply to new code. Read the matching pattern before changing
@@ -1594,5 +1594,57 @@ freshness: "explicit keys win" only protects the helper when the explicit value 
 at execution time. A branch that restates the whole helper - the recovery is the only one -
 must read the helper where it runs, not where it was triggered. Tests:
 `tests/test_recovery_live_parity.py::TestIssue749QueuedRecoveryReadsTheLiveHelper`.
+
+---
+
+### Bug Pattern BI: The ventilation floor was driven as a target — a resident arrival lowered an open cover (Issue #746)
+
+**Symptom:** Cover open (100), window tilted, `auto_ventilate_options: []`, `resident_config`
+without `resident_allow_opening` and without `resident_closing_enabled`. The resident sensor
+switches on and the cover drops to the ventilation position. With a closed window the same
+arrival moves nothing; tilting the window after the arrival moves nothing either.
+
+**Cause:** With a present resident and no opening permission the cascade's `base_target` is
+`cls`, so a tilted window yields `effective_state == 'vnt'`. The arrival's ventilation-hold
+leaf drove on `state_gates.vnt` alone, which only asks "not there yet", never "from which
+side". The contact handler has always split the two directions.
+
+**Fix:** `will_drive` of that leaf permits a downward drive only when the arrival would
+otherwise close for privacy (`is_down_enabled`, `resident_flags.closing_trigger` and the
+closing condition — the `arrive_target == 'cls'` terms) or with `if_lower_enabled`. Raising
+from below and slat corrections within `position_tolerance` stay. The branch is still
+consumed and persists `res` (Invariant 1).
+
+**Rule:** VENT is a floor, not a target. `effective_state == 'vnt'` does not entitle a branch
+to lower a cover; a downward drive to the ventilation position needs its own owner.
+Tests: `tests/test_resident_arrival_vent_floor.py`.
+
+### Bug Pattern BJ: The manual detection judged its settle window with a snapshot from before the queue (Issue #743)
+
+**Symptom:** Random `man: 1` after regular openings/closings on venetian blinds with a long
+`tilt_delay`. The manual run's log shows the *old* `bas`, a fraction of a second after the
+driving run's helper write.
+
+**Cause:** `t_manual_tilt` / `t_manual_position` fire 60 s after the last change, which
+happens *during* CCA's own travel. The driving run is then still parked in `tilt_delay`; the
+manual run queues behind it. `helper_ts_drive` is a top-level variable, rendered when the
+trigger fires, while `d` is stamped only at the end of the driving run. Pattern AP removed the
+`current == 0` suppression because the manual run "executes after the concurrent run's helper
+write" — true for the write, not for the snapshot it compared. Skipping a redundant tilt
+command does not help: the change that fires the trigger is the travel itself.
+
+**Fix:** `live_helper_stamps` (action scope, next to `drive_contradicted`) parses `d` and `t`
+from the helper as stored when the run executes, falling back to the snapshot when the helper
+is unreadable. The settle window and all three stamp terms of `drive_contradicted` (Pattern BE)
+read `live_helper_ts_drive` / `live_helper_ts_write`. The counter-move term needs it as much
+as the window: on the snapshot it compared CCA's own travel with the *previous* target (a
+closing looks like a move away from "open") and reported it as manual. With the live stamp the
+report that fired the trigger predates the drive write, so `applies` is false. A state write
+that landed while the run queued (`t > d`) keeps the suppression, as Pattern BE demands.
+The harness hid this race rather than exposing it once it stepped in 20 s (`6587bd5`).
+
+**Rule:** Same family as Pattern AQ, BD and BH: under `mode: queued`, a comparison with something
+an earlier run writes needs a live read at the point of use.
+Tests: `tests/test_manual_detection_drive_window.py::TestQueuedManualRunReadsTheStampsLive`.
 
 ---

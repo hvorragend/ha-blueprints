@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.12.30
+    **Version**: 2026.12.30 V2
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -2750,7 +2750,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.12.30"
+  version: "2026.12.30 V2"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -5220,6 +5220,17 @@ actions:
         cls: "closed"
         non: "no change"
 
+      # Last drive / last write as stored NOW (Bug Pattern BJ, #743). A manual
+      # run may have queued behind the drive that caused its trigger: helper_json
+      # is from the moment the trigger fired, `d` is stamped when that drive ends.
+      live_helper_stamps: >-
+        {% set live = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
+        {% set raw = live | from_json(default={}) if live not in invalid_states else {} %}
+        {{ {'d': raw.d | default(helper_ts_drive, true) | int(helper_ts_drive),
+            't': raw.t | default(helper_ts_write, true) | int(helper_ts_write)} }}
+      live_helper_ts_drive: "{{ live_helper_stamps.d | int }}"
+      live_helper_ts_write: "{{ live_helper_stamps.t | int }}"
+
       # Manual counter-move inside the drive settle window (Bug Pattern BE).
       # Within drive_time + 60 s of a dispatch a position change counts as
       # CCA's own feedback - unless it was reported after the dispatch write,
@@ -5238,8 +5249,8 @@ actions:
         {% set margin = [position_tolerance | int(0), 2] | max %}
         {% set applies = trigger is defined and trigger.id | default('') == 't_manual_position' and
              not prevent_flags.default_cover_actions and
-             helper_ts_drive > 0 and helper_ts_write <= helper_ts_drive and
-             new_s is not none and as_timestamp(new_s.last_updated | default(0), 0) > helper_ts_drive and
+             live_helper_ts_drive > 0 and live_helper_ts_write <= live_helper_ts_drive and
+             new_s is not none and as_timestamp(new_s.last_updated | default(0), 0) > live_helper_ts_drive and
              0 <= target <= 100 and is_number(pos_from) and is_number(pos_to) %}
         {% set off_from = (pos_from | float(0)) - target %}
         {% set off_to = (pos_to | float(0)) - target %}
@@ -8241,9 +8252,26 @@ actions:
                           - "{{ is_ventilation_enabled }}"
                           - *auto_ventilate_condition_check
                         sequence:
+                          # The ventilation position is a floor: an arrival lowers the
+                          # cover onto it only where it would otherwise close for
+                          # privacy, or with the lower-from-above option (#746)
+                          - alias: "Resident arriving: evaluate the closing condition for the ventilation floor"
+                            if:
+                              - "{{ is_down_enabled and resident_flags.closing_trigger }}"
+                              - *auto_down_condition_check
+                            then:
+                              - variables:
+                                  arrive_lowering_ok: true
+                            else:
+                              - variables:
+                                  arrive_lowering_ok: "{{ ventilation_flags.if_lower_enabled }}"
                           - variables:
-                              will_drive: "{{ state_gates.vnt }}"
-                              log_user: "the resident is present, staying at the ventilation position"
+                              will_drive: >-
+                                {{ state_gates.vnt and
+                                   (arrive_lowering_ok or
+                                    not position_comparisons.current_above_ventilate or
+                                    (current_position - ventilate_position) | abs <= position_tolerance) }}
+                              log_user: "the resident is present, {{ 'staying at the ventilation position' if will_drive or in_ventilate_position else 'the cover stays where it is' }}"
                               drive_plan: "{{ dict(state_targets.vnt, run=will_drive, delay_s=drive_delay_standard) }}"
                               update_values:
                                 # Resident arriving, window tilted — hold ventilate position
@@ -8567,8 +8595,9 @@ actions:
           - "{{ trigger.id in ['t_manual_position', 't_manual_tilt'] }}"
           - "{{ not (trigger.id == 't_manual_position' and in_reset_override_position and helper_state_manual) }}"
           # Inside the drive settle window only a counter-move against CCA's
-          # own movement counts (drive_contradicted, Bug Pattern BE)
-          - "{{ as_timestamp(now()) > helper_ts_drive + drive_time | default(90) + 60 or drive_contradicted }}"
+          # own movement counts (drive_contradicted, Bug Pattern BE). The window
+          # counts from the drive stamp as stored now (Bug Pattern BJ, #743)
+          - "{{ as_timestamp(now()) > live_helper_ts_drive + drive_time | default(90) + 60 or drive_contradicted }}"
           - "{{ trigger.from_state is not none and trigger.to_state is not none }}"
           - "{{ trigger.from_state.state not in invalid_states }}"
           - "{{ trigger.to_state.state not in invalid_states }}"
