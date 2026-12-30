@@ -43,6 +43,8 @@ def reload_automations(world):
 
 
 RICH_EVENTS = {
+    # One minute after the morning opening: a counter-move inside the drive settle window
+    "06:02": [hand(40)],
     "07:10": [reload_automations],
     "09:00": [toggle("binary_sensor.win_tilt")], "09:20": [toggle("binary_sensor.win_tilt")],
     "11:00": [toggle("binary_sensor.win_open")], "11:15": [toggle("binary_sensor.win_open")],
