@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.12.25
+    **Version**: 2026.12.30
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -436,6 +436,8 @@ blueprint:
             Can be used to recognise manual control. Please round up a little and do not adjust too precisely. Is used to delay the trigger if too much or incorrect position data is sent back.
             <br /><br />
             Within this time, it is assumed that CCA has carried out the last action. Otherwise, CCA would react to its own commands and recognize them as manual intervention.
+            <br /><br />
+            Exception: moving the cover clearly away from the position CCA is driving it to is recognized as manual intervention even within this time. A deviation of up to the position tolerance (at least 2 %) is ignored. This exception does not apply while "Use custom actions only" is enabled.
           default: 90
           selector:
             number:
@@ -2748,7 +2750,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.12.25"
+  version: "2026.12.30"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -5210,6 +5212,31 @@ actions:
         cls: "closed"
         non: "no change"
 
+      # Manual counter-move inside the drive settle window (Bug Pattern BE).
+      # Within drive_time + 60 s of a dispatch a position change counts as
+      # CCA's own feedback - unless it was reported after the dispatch write,
+      # no state write has moved the projected target since (t <= d), and it
+      # moves away from that target without crossing it (crossing is an
+      # overshoot). The margin (at least 2 %) keeps end-position jitter out.
+      # Off with custom-only cover actions: their travel is not known here.
+      drive_contradicted: >-
+        {% set old_s = (trigger.from_state | default(none)) if trigger is defined else none %}
+        {% set new_s = (trigger.to_state | default(none)) if trigger is defined else none %}
+        {% set attr = 'position' if position_source == 'position_attr' else 'current_position' %}
+        {% set by_state = position_source == 'custom_sensor' %}
+        {% set pos_from = none if old_s is none else old_s.state if by_state else old_s.attributes[attr] | default(none) %}
+        {% set pos_to = none if new_s is none else new_s.state if by_state else new_s.attributes[attr] | default(none) %}
+        {% set target = (state_targets[effective_state] | default({})).target | default(101) | int(101) %}
+        {% set margin = [position_tolerance | int(0), 2] | max %}
+        {% set applies = trigger is defined and trigger.id | default('') == 't_manual_position' and
+             not prevent_flags.default_cover_actions and
+             helper_ts_drive > 0 and helper_ts_write <= helper_ts_drive and
+             new_s is not none and as_timestamp(new_s.last_updated | default(0), 0) > helper_ts_drive and
+             0 <= target <= 100 and is_number(pos_from) and is_number(pos_to) %}
+        {% set off_from = (pos_from | float(0)) - target %}
+        {% set off_to = (pos_to | float(0)) - target %}
+        {{ applies and off_from * off_to >= 0 and (off_to | abs) - (off_from | abs) > margin }}
+
       # Forecast data normalisation.
       # Temperature from sensor (priority) or weather entity
       forecast_temp_raw: >-
@@ -6364,7 +6391,7 @@ actions:
               # waited on (defer_to_shading / opening handler handoff). Its execution
               # trigger can never fire again, so reconcile the held-back open target
               # here - even on a hygiene-only run, behind the opening gates of the
-              # live shading-start abort it stands in for (Bug Pattern BE, #734).
+              # live shading-start abort it stands in for (Bug Pattern BF, #734).
               stale_opening_handoff: >-
                 {{ pending_is_stale and helper_state_pending == 'beg' and
                    recovered_pending == 'non' and recovered_state == 'opn' and
@@ -8487,7 +8514,9 @@ actions:
           - "{{ trigger.id is defined }}"
           - "{{ trigger.id in ['t_manual_position', 't_manual_tilt'] }}"
           - "{{ not (trigger.id == 't_manual_position' and in_reset_override_position and helper_state_manual) }}"
-          - "{{ as_timestamp(now()) > helper_ts_drive + drive_time | default(90) + 60 }}"
+          # Inside the drive settle window only a counter-move against CCA's
+          # own movement counts (drive_contradicted, Bug Pattern BE)
+          - "{{ as_timestamp(now()) > helper_ts_drive + drive_time | default(90) + 60 or drive_contradicted }}"
           - "{{ trigger.from_state is not none and trigger.to_state is not none }}"
           - "{{ trigger.from_state.state not in invalid_states }}"
           - "{{ trigger.to_state.state not in invalid_states }}"

@@ -168,6 +168,8 @@ Tolerance to be applied when comparing the current position with the to be posit
 
 Can be used to recognise manual control. Please round up a little and do not adjust too precisely. Is used to delay the trigger if too much or incorrect position data is sent back. <br /><br /> Within this time, it is assumed that CCA has carried out the last action. Otherwise, CCA would react to its own commands and recognize them as manual intervention.
 
+Exception: moving the cover clearly away from the position CCA is driving it to is recognized as manual intervention even within this time. A deviation of up to the [Position Tolerance](#position_tolerance) (at least 2 %) is ignored. This exception does not apply while "Use custom actions only" is enabled.
+
 ---
 
 [⬅️ Handbook index](index) · Previous: [⚙️ Features & Modes](features) · Next: [⏰ Time & Calendar Control](time)
