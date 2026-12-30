@@ -117,7 +117,15 @@ change to the step layout: both tools resolve branches and outcomes from trace p
 
 ## How it works
 
-- Time is frozen and advances one minute per tick. `World.settle()` runs the event loop
+- Time is frozen and advances in steps of 20 seconds (`TICK_SECONDS` in `sim.py`); events
+  and the environment are still set once per simulated minute. The step must stay well
+  below a minute. The blueprint waits 1-2 s after a cover command before it writes the
+  helper, and the manual-detection triggers fire 60 s after the last position change.
+  Home Assistant renders an automation's variables when the trigger fires, not when a
+  queued run starts - with one step per minute both landed in the same step, the trigger
+  read the helper from before the write, and CCA's own movement was recorded as a manual
+  change (20 of 21 detections in the scripted day). Outputs recorded with the one-minute
+  step are not comparable with later ones. `World.settle()` runs the event loop
   until nothing is runnable; the stock `hass.async_block_till_done()` would wait forever
   for a run parked in a `delay:`.
 - The cover is a stand-in service that records every call and moves the entity like a
