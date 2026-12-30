@@ -4,7 +4,7 @@ blueprint:
     # ⭐ Cover Control Automation (CCA) ⭐
     Cover Control Automation is a comprehensive Home Assistant blueprint which automatically manages your window coverings (such as roller shutters and blinds) based on time, the position of the sun, and weather conditions. It adapts intelligently to your preferences, largely eliminating the need for manual adjustments.
 
-    **Version**: 2026.12.22 V3
+    **Version**: 2026.12.30 V2
 
     ### 🔗 Resources & Support
     📢 **Latest Changes**: [Changelog](https://hvorragend.github.io/ha-blueprints/CHANGELOG) | ✨ **Highlights**: [Key Features](https://hvorragend.github.io/ha-blueprints/#key-features)
@@ -199,8 +199,11 @@ blueprint:
             Independent of this setting, CCA always cleans up its status helper when it comes
             back: a sun shading left over from an earlier day, a waiting period that can no
             longer run, an override reset that came due in the meantime, and a force function
-            whose switch dropped out are corrected. That never moves the cover — it only stops
-            the automation from acting on an outdated status later on.
+            whose switch dropped out are corrected. That never moves the cover — except when
+            it clears a dead shading-start waiting period that had been holding an opening
+            back: that opening is completed, because the waiting period can never run again.
+            It is only completed while an opening is still due at that moment, never after
+            the closing time.
 
 
             📖 More details in the [CCA Handbook](https://hvorragend.github.io/ha-blueprints/handbook/features#enable_recovery).
@@ -433,6 +436,8 @@ blueprint:
             Can be used to recognise manual control. Please round up a little and do not adjust too precisely. Is used to delay the trigger if too much or incorrect position data is sent back.
             <br /><br />
             Within this time, it is assumed that CCA has carried out the last action. Otherwise, CCA would react to its own commands and recognize them as manual intervention.
+            <br /><br />
+            Exception: moving the cover clearly away from the position CCA is driving it to is recognized as manual intervention even within this time. A deviation of up to the position tolerance (at least 2 %) is ignored. This exception does not apply while "Use custom actions only" is enabled.
           default: 90
           selector:
             number:
@@ -2745,7 +2750,7 @@ trigger_variables:
 ################################################################################
 
 variables:
-  version: "2026.12.22 V3"
+  version: "2026.12.30 V2"
 
   # Force pause
   is_paused: "{{ force_pause != [] and states(force_pause) in ['on', 'true'] }}"
@@ -3373,6 +3378,14 @@ variables:
        recovery_mode == 'always' or
        (trigger is defined and trigger.id | default('') == 't_instance_activated') or
        ((recovery_mode == 'outage' or instance_activated) and not is_restart_run) }}
+
+  # LIVE SCHEDULE CLAIM - Did the recovery gate claim a live opening/closing event?
+  # Such a trigger is no replay of the outage: its base flip and drive run behind
+  # the shared live gates even with the catch-up off (#751). Same id match as the
+  # live opening/closing entries.
+  live_schedule_claim:
+    opening: "{{ trigger is defined and trigger.id | default('') is match('^(t_open|t_calendar_event)') }}"
+    closing: "{{ trigger is defined and trigger.id | default('') is match('^(t_close|t_calendar_event)') }}"
 
   # SHADED STATUS - Is cover currently shaded (not pending)?
   # True when shade == 1 AND no pending start armed
@@ -5207,6 +5220,42 @@ actions:
         cls: "closed"
         non: "no change"
 
+      # Last drive / last write as stored NOW (Bug Pattern BJ, #743). A manual
+      # run may have queued behind the drive that caused its trigger: helper_json
+      # is from the moment the trigger fired, `d` is stamped when that drive ends.
+      live_helper_stamps: >-
+        {% set live = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
+        {% set raw = live | from_json(default={}) if live not in invalid_states else {} %}
+        {{ {'d': raw.d | default(helper_ts_drive, true) | int(helper_ts_drive),
+            't': raw.t | default(helper_ts_write, true) | int(helper_ts_write)} }}
+      live_helper_ts_drive: "{{ live_helper_stamps.d | int }}"
+      live_helper_ts_write: "{{ live_helper_stamps.t | int }}"
+
+      # Manual counter-move inside the drive settle window (Bug Pattern BE).
+      # Within drive_time + 60 s of a dispatch a position change counts as
+      # CCA's own feedback - unless it was reported after the dispatch write,
+      # no state write has moved the projected target since (t <= d), and it
+      # moves away from that target without crossing it (crossing is an
+      # overshoot). The margin (at least 2 %) keeps end-position jitter out.
+      # Off with custom-only cover actions: their travel is not known here.
+      drive_contradicted: >-
+        {% set old_s = (trigger.from_state | default(none)) if trigger is defined else none %}
+        {% set new_s = (trigger.to_state | default(none)) if trigger is defined else none %}
+        {% set attr = 'position' if position_source == 'position_attr' else 'current_position' %}
+        {% set by_state = position_source == 'custom_sensor' %}
+        {% set pos_from = none if old_s is none else old_s.state if by_state else old_s.attributes[attr] | default(none) %}
+        {% set pos_to = none if new_s is none else new_s.state if by_state else new_s.attributes[attr] | default(none) %}
+        {% set target = (state_targets[effective_state] | default({})).target | default(101) | int(101) %}
+        {% set margin = [position_tolerance | int(0), 2] | max %}
+        {% set applies = trigger is defined and trigger.id | default('') == 't_manual_position' and
+             not prevent_flags.default_cover_actions and
+             live_helper_ts_drive > 0 and live_helper_ts_write <= live_helper_ts_drive and
+             new_s is not none and as_timestamp(new_s.last_updated | default(0), 0) > live_helper_ts_drive and
+             0 <= target <= 100 and is_number(pos_from) and is_number(pos_to) %}
+        {% set off_from = (pos_from | float(0)) - target %}
+        {% set off_to = (pos_to | float(0)) - target %}
+        {{ applies and off_from * off_to >= 0 and (off_to | abs) - (off_from | abs) > margin }}
+
       # Forecast data normalisation.
       # Temperature from sensor (priority) or weather entity
       forecast_temp_raw: >-
@@ -6155,6 +6204,40 @@ actions:
             ((automation_resumed or instance_activated or midnight_reset_missed) and
              trigger.id not in ['t_manual_position', 't_manual_tilt']) }}"
     then:
+      # helper_json is rendered when the run is triggered. A run that waited in the
+      # queue re-bases its helper inputs on the live helper here, so it neither
+      # decides on nor writes back what the run ahead of it replaced (#749).
+      - alias: "Recovery: re-read the status helper"
+        variables:
+          recovery_helper: >-
+            {% set live_state = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
+            {% set live_raw = live_state | from_json(default={}) if live_state not in invalid_states and live_state | regex_match("((\[[^\}]+)?\{\s*[^\}\{]{3,}?:.*\}([^\{]+\])?)") else {} %}
+            {{ live_raw if live_raw.bas is defined and live_raw.v is defined and live_raw.v == 6 else helper_json }}
+      - variables:
+          # Another run wrote the helper while this one waited (not this run's own repair)
+          recovery_superseded: >-
+            {{ helper_repair | default('non') == 'non' and
+               recovery_helper.t | default(0) | int > helper_ts_write }}
+      - alias: "Recovery: re-base the helper inputs on the live helper"
+        variables:
+          # The intervening write consumed the stale-day claim, and an override it
+          # cleared or re-stamped is no longer the one that expired
+          stale_day: "{{ stale_day and not recovery_superseded }}"
+          override_expired: >-
+            {{ override_expired and
+               (not recovery_superseded or
+                (recovery_helper.man | default(0) | int == 1 and
+                 (recovery_helper.ts | default({})).man | default(0) | int == helper_ts_man)) }}
+          helper_state_base: "{{ recovery_helper.bas | default('opn') }}"
+          helper_state_shade: "{{ recovery_helper.shd | default(0) | int == 1 }}"
+          helper_state_pending: "{{ recovery_helper.pnd | default('non') }}"
+          helper_state_window: "{{ recovery_helper.win | default('cls') }}"
+          helper_state_force: "{{ recovery_helper.frc | default('non') }}"
+          helper_state_manual: "{{ recovery_helper.man | default(0) | int == 1 }}"
+          helper_ts_open: "{{ (recovery_helper.ts | default({})).opn | default(0) | int }}"
+          helper_ts_close: "{{ (recovery_helper.ts | default({})).cls | default(0) | int }}"
+          helper_ts_pending_due: "{{ (recovery_helper.ts | default({})).due | default(0) | int }}"
+          helper_ts_pending_arm: "{{ (recovery_helper.ts | default({})).arm | default(0) | int }}"
       - variables:
           # Emulates the 23:55 reset, which did not run while the automation was off
           recovered_shade: "{{ helper_state_shade and not stale_day }}"
@@ -6230,7 +6313,7 @@ actions:
         choose:
           - alias: "Recovery: catching up an opening"
             conditions:
-              - "{{ recovery_catch_up and recovered_base == 'opn' and helper_state_base != 'opn' }}"
+              - "{{ (recovery_catch_up or live_schedule_claim.opening) and recovered_base == 'opn' and helper_state_base != 'opn' }}"
               - "{{ base_gates.opening.schedule_ok }}"
               - "{{ base_gates.opening.once_ok }}"
             sequence:
@@ -6239,7 +6322,7 @@ actions:
 
           - alias: "Recovery: catching up a closing"
             conditions:
-              - "{{ recovery_catch_up and recovered_base == 'cls' and helper_state_base != 'cls' }}"
+              - "{{ (recovery_catch_up or live_schedule_claim.closing) and recovered_base == 'cls' and helper_state_base != 'cls' }}"
               - "{{ not is_evening_phase or base_gates.closing.schedule_ok }}"
               - "{{ base_gates.closing.once_ok }}"
             sequence:
@@ -6260,6 +6343,9 @@ actions:
               caught_up_closing: "{{ new_base == 'cls' and helper_state_base != 'cls' }}"
               caught_up_opening: "{{ new_base == 'opn' and helper_state_base != 'opn' }}"
           - variables:
+              # The claimed trigger was a live opening/closing event and its flip
+              # passed the live gates: this run reconciles it like a catch-up (#751)
+              live_schedule_flip: "{{ not recovery_catch_up and (caught_up_opening or caught_up_closing) }}"
               recovered_cascade_window: >-
                 {{ 'cls' if caught_up_closing and recovered_window == 'tlt' and not recovered_vent_ok else recovered_window }}
               # Priority cascade - mirrors effective_state, but on the recovered base
@@ -6293,7 +6379,7 @@ actions:
               # Shading re-evaluated from the current conditions. Arming is a catch-up (it
               # drives later); clearing a stale pending is hygiene and happens either way
               recovered_pending: >-
-                {% if not recovery_catch_up or not is_shading_enabled or (helper_state_pending != 'non' and not pending_is_stale) %}
+                {% if not (recovery_catch_up or (caught_up_opening and live_schedule_flip | default(false))) or not is_shading_enabled or (helper_state_pending != 'non' and not pending_is_stale) %}
                   non
                 {% elif not recovered_shade and shading_start_warranted and shading_once_guard_ok %}
                   beg
@@ -6357,6 +6443,16 @@ actions:
               defer_to_shading_end: >-
                 {{ recovered_pending == 'end' and recovered_state == 'shd' and
                    live_force == 'non' }}
+              # A stale start pending this run clears may be what an opening deferral
+              # waited on (defer_to_shading / opening handler handoff). Its execution
+              # trigger can never fire again, so reconcile the held-back open target
+              # here - even on a hygiene-only run, behind the opening gates of the
+              # live shading-start abort it stands in for (Bug Pattern BF, #734).
+              stale_opening_handoff: >-
+                {{ pending_is_stale and helper_state_pending == 'beg' and
+                   recovered_pending == 'non' and recovered_state == 'opn' and
+                   not stale_day and not lockout_blocks_shading and
+                   base_gates.opening.schedule_ok and base_gates.opening.once_ok }}
               # From the shared reconciler projection, so the shading target honours the alternate depth
               target_position: "{{ state_targets[recovered_state].target | int }}"
               target_tilt_position: "{{ state_targets[recovered_state].target_tilt | int }}"
@@ -6467,7 +6563,11 @@ actions:
               log_extra: >-
                 {%- set ns = namespace(tags=[], notes=[]) -%}
                 {%- for flag, tag in [
-                      (not recovery_catch_up, 'hygiene only, no catch-up'),
+                      (not recovery_catch_up and not (live_schedule_flip | default(false)) and
+                       not (stale_opening_handoff | default(false)),
+                       'hygiene only, no catch-up'),
+                      (live_schedule_flip | default(false), 'live schedule event'),
+                      (recovery_superseded | default(false), 'queued behind another run, status re-read'),
                       (instance_activated, 'instance activated'),
                       (automation_resumed, 'automation resumed'),
                       (is_restart_run, 'restart'),
@@ -6480,6 +6580,8 @@ actions:
                       (override_expired, 'expired manual override cleared'),
                       (defer_to_shading, 'opening deferred to shading'),
                       (defer_to_shading_end, 'shading drive withheld (end pending armed)'),
+                      (stale_opening_handoff | default(false),
+                       'held-back opening reconciled after stale shading pending'),
                       (caught_up_closing_hold, 'drive withheld (closing hold)'),
                       (caught_up_opening_hold, 'drive withheld (morning opening disabled)'),
                       (not transition_manual_allows, 'drive withheld (manual override)'),
@@ -6494,7 +6596,10 @@ actions:
                   {%- set ns.notes = ns.notes + [note] -%}
                 {%- endfor -%}
                 {%- set flip_note = ' (schedule says ' ~ recovered_base ~ ', a live opening/closing gate refused the flip)'
-                      if recovery_catch_up and recovered_base != new_base else '' -%}
+                      if (recovery_catch_up or
+                          (live_schedule_claim.opening and recovered_base == 'opn') or
+                          (live_schedule_claim.closing and recovered_base == 'cls')) and
+                         recovered_base != new_base else '' -%}
                 {%- set hold_notes = (', ' ~ ns.notes | join(', ')) if ns.notes else '' -%}
                 {{ 'Manual override reset reconciliation' if manual_reset_event else 'Recovery' }}
                 {%- for tag in ns.tags %} ({{ tag }}){% endfor %}:
@@ -6505,9 +6610,13 @@ actions:
                 state {{ recovered_state }}, target {{ target_position }}{{ hold_notes }}
           - variables:
               # THE catch-up gate. Everything above is hygiene (it only prevents a wrong
-              # movement); driving the cover is the only part that causes one
+              # movement); driving the cover is the only part that causes one. A stale
+              # start pending that cleared a held-back opening is exempt: that drive was
+              # already decided (defer_to_shading) and the pending can no longer deliver it
               will_drive: >-
-                {{ recovery_catch_up and not is_paused and recovery_allowed and
+                {{ (recovery_catch_up or live_schedule_flip | default(false) or
+                    stale_opening_handoff | default(false)) and
+                   not is_paused and recovery_allowed and
                    not caught_up_closing_hold and not caught_up_opening_hold and
                    not closing_ownership_hold and not opening_ownership_hold and
                    transition_manual_allows and
@@ -8485,12 +8594,10 @@ actions:
           - "{{ trigger.id is defined }}"
           - "{{ trigger.id in ['t_manual_position', 't_manual_tilt'] }}"
           - "{{ not (trigger.id == 't_manual_position' and in_reset_override_position and helper_state_manual) }}"
-          # Live re-read: this run may have queued behind the drive that caused its
-          # trigger, and that drive stamps `d` only at its very end (#743)
-          - >-
-            {% set live = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
-            {% set live_drive = (live | from_json(default={})).d if live not in invalid_states else none %}
-            {{ as_timestamp(now()) > live_drive | default(helper_ts_drive, true) | int + drive_time | default(90) + 60 }}
+          # Inside the drive settle window only a counter-move against CCA's
+          # own movement counts (drive_contradicted, Bug Pattern BE). The window
+          # counts from the drive stamp as stored now (Bug Pattern BJ, #743)
+          - "{{ as_timestamp(now()) > live_helper_ts_drive + drive_time | default(90) + 60 or drive_contradicted }}"
           - "{{ trigger.from_state is not none and trigger.to_state is not none }}"
           - "{{ trigger.from_state.state not in invalid_states }}"
           - "{{ trigger.to_state.state not in invalid_states }}"

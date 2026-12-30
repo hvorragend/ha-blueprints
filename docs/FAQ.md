@@ -1064,6 +1064,7 @@ Lockout Protection Options:
 - Position change not caused by CCA
 - Tilt change not caused by CCA
 - Change occurs after "Drive Time" buffer period
+- Within the "Drive Time" buffer period only a move clearly away from the position CCA is driving to counts (not while "Use custom actions only" is enabled)
 
 **What happens:**
 - Helper status set to "manual"

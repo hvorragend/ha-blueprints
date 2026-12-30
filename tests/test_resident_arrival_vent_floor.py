@@ -1,5 +1,5 @@
 """
-Issue #746 / Bug Pattern BE: a resident arrival with a tilted window must treat the
+Issue #746 / Bug Pattern BI: a resident arrival with a tilted window must treat the
 ventilation position as a floor. It may lower the cover onto it only when the arrival
 would otherwise close for privacy, or with the lower-from-above option.
 

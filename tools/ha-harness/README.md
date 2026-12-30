@@ -30,7 +30,17 @@ Python 3.14 is required by the pinned Home Assistant release.
 cd tools/ha-harness
 uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -r requirements.txt \
+  -c .venv/lib/python3.14/site-packages/homeassistant/package_constraints.txt
 ```
+
+The second install is not optional. `requirements.txt` pins only the plugin, so the first
+one resolves Home Assistant's own dependencies to their newest releases. The second
+brings them back to the versions that Home Assistant release was built against; the
+constraints file ships inside the `homeassistant` package and only exists after the first
+install. Without it every test fails during set-up - seen with `habluetooth` 10, where a
+fixture of the plugin patches a function that no longer exists
+(`AttributeError: ... 'habluetooth.util' ... does not have the attribute 'recover_adapter'`).
 
 A newer Home Assistant needs the plugin release that was built for it. Check that the two
 fit before bumping the pin: the plugin patches core internals and breaks on a mismatch.
@@ -57,7 +67,10 @@ CCA_BPS=origin/main,worktree CCA_SEEDS=$(seq -s, 1 60),$(seq -s, 1001 1030) CCA_
 every result line that was reached and how often. About 12 minutes for the 91 households
 above on four cores.
 
-- `scenarios.py` is one scripted day with every feature switched on.
+- `scenarios.py` is one scripted day with every feature switched on. It contains a hand
+  move one minute after the morning opening: the random households practically never
+  move the cover right after a CCA drive, so without it no comparison reaches the
+  counter-move detection inside the drive settle window (Bug Pattern BE).
 - `fuzz.py` builds random households from a seed: the inputs are sampled from the input
   selectors of the first blueprint in `CCA_BPS` (both versions get the same inputs), the
   timeline mixes sensor toggles, manual movements, reloads, the automation being switched
@@ -117,7 +130,15 @@ change to the step layout: both tools resolve branches and outcomes from trace p
 
 ## How it works
 
-- Time is frozen and advances one minute per tick. `World.settle()` runs the event loop
+- Time is frozen and advances in steps of 20 seconds (`TICK_SECONDS` in `sim.py`); events
+  and the environment are still set once per simulated minute. The step must stay well
+  below a minute. The blueprint waits 1-2 s after a cover command before it writes the
+  helper, and the manual-detection triggers fire 60 s after the last position change.
+  Home Assistant renders an automation's variables when the trigger fires, not when a
+  queued run starts - with one step per minute both landed in the same step, the trigger
+  read the helper from before the write, and CCA's own movement was recorded as a manual
+  change (20 of 21 detections in the scripted day). Outputs recorded with the one-minute
+  step are not comparable with later ones. `World.settle()` runs the event loop
   until nothing is runnable; the stock `hass.async_block_till_done()` would wait forever
   for a run parked in a `delay:`.
 - The cover is a stand-in service that records every call and moves the entity like a

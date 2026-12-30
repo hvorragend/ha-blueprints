@@ -1,4 +1,4 @@
-# CCA Known Bug Patterns (A–BF, with cause and fix)
+# CCA Known Bug Patterns (A–BJ, with cause and fix)
 
 The regression catalog. Most patterns are pinned by tests, but the *rules*
 derived from them apply to new code. Read the matching pattern before changing
@@ -1417,7 +1417,187 @@ Tests: `tests/test_apply_transition_architecture.py::TestPostDelayLiveForceGate`
 
 ---
 
-### Bug Pattern BE: The ventilation floor was driven as a target — a resident arrival lowered an open cover (Issue #746)
+### Bug Pattern BE: The drive settle window swallowed the user's counter-move — a cover raised by hand right after CCA closed it stayed unmanaged (KNX field report, 2026-11-17)
+
+**Symptom:** CCA closes a cover (`closing 100 → closed 0`). 17 s after arrival the user
+raises it by wall button (`open 1 → opening 2 → open 98`); on a second cover the user
+stops CCA's close at 10 % and raises it 12 s later (`opening 10 → open 100`). Neither is
+recorded: `man` stays `0`, and the next automatic event (window closed after
+ventilation) drives both covers straight back down.
+
+**Cause:** Branch 9's settle window `now > d + drive_time + 60` (Bug Pattern AP) drops
+*every* position change within ~150 s of a dispatch as CCA's own feedback. The trigger's
+`for: 60` fires the final report ~60 s after the user's action, i.e. still inside the
+window, and the stable position never re-fires (same loss mode as AP/AX).
+
+**Fix:** The window gate is `outside window or drive_contradicted`. The action-scope
+variable `drive_contradicted` (next to `state_targets`) is true only for
+`t_manual_position` when **all** of these hold:
+
+- the built-in cover services are in use (`not prevent_flags.default_cover_actions`) —
+  with custom-only actions `d` is stamped, but where the user's action sends the cover
+  is unknown;
+- the trigger's `to_state` was reported **after** the dispatch write
+  (`to_state.last_updated > d`) — keeps the #614 queued ordering: a manual event that
+  fired before a dispatch but runs after it stays suppressed;
+- **no state write since the drive** (`helper_ts_write <= helper_ts_drive`) — the
+  projected target `state_targets[effective_state].target` is then the one the drive went
+  to;
+- the change is a **counter-move**: `|to − target| − |from − target| > margin`, and
+  `from` and `to` are on the same side of the target (`(from − target) · (to − target) ≥ 0`).
+  A change that crosses the target is an overshoot of CCA's own drive
+  (`closing 31 → open 25` for target 30), not a move against it.
+
+`margin = max(position_tolerance, 2)`: a fixed 2 % floor so `position_tolerance: 0` with
+KNX end-position jitter (`closed 0 → open 1`) is never a counter-move. The source-group
+dead-band / mid-travel disjuncts (Q, AX) still apply after the gate.
+
+**Deliberate scope:**
+- Counter-move only, **no stop rule**. "The cover came to rest short of the target" is
+  not distinguishable from CCA's own arrival on an actuator that lands a few percent off
+  (`closing 40 → open 33` for target 30, opening that ends at 97). `position_tolerance`
+  defaults to 0 and nobody had to set it for the settle window before, so a stop rule
+  would put those installations under Manual Override after every drive. Both field
+  reports end in a move away from the target and need no stop rule. Do not add one
+  without a margin well above end-position accuracy, or an opt-in.
+- Position only. Tilt keeps the plain window: CCA's own tilt stages move the slats away
+  from the final angle and back (tilt-before-position alignment, `tilt_first` reset), so a
+  counter-move rule on tilt would classify CCA's own slat travel as manual.
+- Default on: this is a detection bug, no new input. A run that cannot prove the target
+  (custom-only actions, any write since `d`, reports before `d`, unknown target) falls
+  back to the old suppression.
+
+**Residuals (accepted):**
+- A cover that is only stopped, or driven on past the target in CCA's own direction,
+  inside the window is still swallowed (no stop rule, see above).
+- A counter-move reported before the dispatch write (the write follows the tilt stage /
+  after-action) or after an unrelated helper write within the window (e.g. a pending
+  re-arm) is still swallowed.
+- A live contact/resident change whose handler has not written yet
+  (≤ `contact_delay_trigger`) can shift `effective_state` for that run.
+- A user before-/after-action that moves the cover itself while the built-in services
+  are active (e.g. a script that runs back up to turn the slats) can read as a
+  counter-move. The template cannot see what a user action does.
+
+**Rule:** A suppression window may only swallow what it is meant to explain. A change that
+contradicts the dispatched movement is evidence against "own feedback" and must not be
+suppressed by a time window alone. Tests:
+`tests/test_manual_detection_drive_window.py::TestCounterMoveInsideDriveWindow`.
+
+---
+
+### Bug Pattern BF: The recovery cleared a stale deferred shading-start pending without the opening it was holding back (Issue #734)
+
+**Symptom:** After a Manual Override reset with `auto_recover_after_manual_reset`
+enabled, the cover stays at the manual position (e.g. 81 %) all day. The reset run
+logs `opening deferred to shading` (`will_drive: false`, `defer_to_shading`) and arms
+`pnd: 'beg'`. The shading start never validates (indoor temperature stays between
+`shading_min_temperatur1` and threshold + hysteresis), so the pending retries every
+`shading_waitingtime_start` until its `shading_start_max_duration` budget is spent. A
+Home Assistant restart or automation resume before the abort execution fires runs the
+recovery as `hygiene only, no catch-up`, clears the now-stale pending
+(`pnd beg->non (stale cleared)`) with `will_drive false`. The helper already says
+`bas: 'opn'`, so no opening trigger fires again and nothing drives the cover open.
+
+**Cause:** Clearing a stale pending (`pending_is_stale` → `recovered_pending: 'non'`)
+is hygiene and deliberately not gated on `recovery_catch_up` (the cleanup must always
+run), but `will_drive` was. The pending that the earlier recovery handed the movement
+to can no longer deliver its abort reconciliation: `t_shading_start_execution` only
+fires on a false→true edge and `ts.due` is already past. So the held-back opening was
+silently dropped. Same family as Bug Pattern AY/AZ (the abort reconciles the open
+target) and AG/AB (a handoff must be deliverable).
+
+**Fix:** `stale_opening_handoff` (`pending_is_stale and helper_state_pending == 'beg'
+and recovered_pending == 'non' and recovered_state == 'opn' and not stale_day and
+not lockout_blocks_shading and base_gates.opening.schedule_ok and
+base_gates.opening.once_ok`) joins `will_drive` as an alternative to
+`recovery_catch_up`: a cleared stale start pending reconciles the held-back open
+target behind every normal recovery gate (pause, force, manual override, ownership,
+the user's opening condition still apply) even on an otherwise hygiene-only run. The
+two `base_gates.opening` terms mirror the live abort's `will_drive`: a hygiene-only
+run never re-derives `bas`, so after an outage that also swallowed the closing the
+helper still says `opn` and only `schedule_ok` keeps the handoff from opening the
+cover in the evening; `once_ok` keeps the once-per-day opening rule. If
+the stale pending is re-armed (`recovered_pending == 'beg'`, catch-up on and shading
+still warranted) or the target is not `opn`, behaviour is unchanged. The trace line
+drops the `hygiene only, no catch-up` tag and notes
+`held-back opening reconciled after stale shading pending` in that case.
+
+**Rule:** Deleting a pending must preserve any movement the pending was standing in
+for — behind the same gates the pending's own delivery path would have applied. The shading abort has done that since Bug Pattern AY; the recovery's stale-pending
+cleanup must too. A dead pending may not be the only record of an already-authorized
+drive. Tests: `tests/test_recovery_live_parity.py::TestIssue734StaleDeferredOpening`.
+
+---
+
+### Bug Pattern BG: The recovery gate claimed a live opening/closing trigger and its hygiene-only `stop:` consumed it (Issue #751)
+
+**Symptom:** With the catch-up off (`enable_recovery: never`, or `outage` on a restart
+run) a cover stays closed past **Time For Drive Up - Late**. The 08:00 trace shows
+`t_open_2` with `is_time_up_late: true` and `base_gates.opening.*` all true, ending in
+`Recovery (hygiene only, no catch-up) (automation resumed) (restart): base cls->cls`,
+`recovered_base: opn`, `will_drive: false`. The cover only opens when another opening
+trigger happens to fire later (sun elevation, 38 minutes late in the report).
+
+**Cause:** `automation_resumed` turns ANY trigger into a recovery run until the first
+helper write. The design accepted that the gate's `stop:` consumes that trigger,
+reasoning that the claim window is only the ~60 s until the resume prompt fires. In
+the field the prompt did not produce a run (all instances were re-created at 07:00:56,
+no helper write for 59 minutes), so the claim stayed armed and ate the first regular
+trigger of the day - the latching ultimate opening time. Both flip conditions and
+`will_drive` were gated on `recovery_catch_up`, so a *live* schedule event was treated
+like a replay of the outage and refused.
+
+**Fix:** `live_schedule_claim.{opening,closing}` (top-level, the same id match as the
+live opening/closing entries) joins `recovery_catch_up` in the matching flip
+condition; `live_schedule_flip` (`not recovery_catch_up and (caught_up_opening or
+caught_up_closing)`) joins it in `will_drive`, and - for an opening flip only - in
+`recovered_pending`, the mirror of the live O-A handoff. The flip still passes the
+shared `base_gates` and every recovery hold. Direction-bound (a claimed closing
+trigger never opens), flip-bound (no flip, no reposition: the run stays hygiene-only)
+and trigger-bound (`t_recovery` / `t_automation_reloaded` still honour the opt-in).
+The trace line reads `(live schedule event)` instead of `(hygiene only, no catch-up)`.
+Why the resume prompt was missed in the report is NOT explained by this fix.
+
+**Rule:** A gate that claims a trigger and then stops must either hand it back or do
+what the trigger's own branch would have done. "The window is short" is an assumption
+about another mechanism's promptness, not a property of the gate. Tests:
+`tests/test_recovery_live_parity.py::TestIssue751LiveScheduleClaim`.
+
+---
+
+### Bug Pattern BH: A queued recovery decides on, and writes back, its trigger-time helper (Issue #749)
+
+**Symptom:** The cover is closed, the helper says `bas: 'opn'` with the `ts.cls` of the day
+before. Two traces 90 ms apart: the closing run writes `bas: 'cls'`, then a `t_recovery` run
+(`hygiene only, no catch-up`, `will_drive: false`) writes `bas: 'opn'` back. The cover had
+reported `unavailable` for a second when the closing drive started; the source trigger's
+30 s settle ended while that drive was still running, so the recovery waited in the queue
+with variables rendered before the closing run's write.
+
+**Cause:** Bug Pattern AQ reaching the one branch its fix could not cover. `helper_update`
+re-reads the live helper, but only for keys a branch *omits* - and the recovery sets every
+key explicitly, each derived from `helper_state_*` / `helper_ts_*` (trigger-time). The same
+snapshot also fed the decisions: a start pending the run ahead had just executed still read
+as armed and past due, so `pending_is_stale` cleared it and `stale_opening_handoff` (#734)
+drove the freshly shaded cover open on a hygiene-only run; with the catch-up on,
+`recovered_pending` armed the consumed pending a second time.
+
+**Fix:** The recovery body starts by parsing the live helper (`recovery_helper`) and
+re-assigning its helper inputs from it, before the first decision. `recovery_superseded`
+retires `stale_day` and a no longer matching `override_expired`. Details and the list of
+inputs that deliberately stay on the snapshot: recovery.md, "The recovery re-reads the
+helper before it decides".
+
+**Rule:** AQ's rule has a second half. A branch that writes a field explicitly owns its
+freshness: "explicit keys win" only protects the helper when the explicit value was derived
+at execution time. A branch that restates the whole helper - the recovery is the only one -
+must read the helper where it runs, not where it was triggered. Tests:
+`tests/test_recovery_live_parity.py::TestIssue749QueuedRecoveryReadsTheLiveHelper`.
+
+---
+
+### Bug Pattern BI: The ventilation floor was driven as a target — a resident arrival lowered an open cover (Issue #746)
 
 **Symptom:** Cover open (100), window tilted, `auto_ventilate_options: []`, `resident_config`
 without `resident_allow_opening` and without `resident_closing_enabled`. The resident sensor
@@ -1439,7 +1619,7 @@ consumed and persists `res` (Invariant 1).
 to lower a cover; a downward drive to the ventilation position needs its own owner.
 Tests: `tests/test_resident_arrival_vent_floor.py`.
 
-### Bug Pattern BF: The manual detection judged its settle window with a snapshot from before the queue (Issue #743)
+### Bug Pattern BJ: The manual detection judged its settle window with a snapshot from before the queue (Issue #743)
 
 **Symptom:** Random `man: 1` after regular openings/closings on venetian blinds with a long
 `tilt_delay`. The manual run's log shows the *old* `bas`, a fraction of a second after the
@@ -1453,11 +1633,18 @@ trigger fires, while `d` is stamped only at the end of the driving run. Pattern 
 write" — true for the write, not for the snapshot it compared. Skipping a redundant tilt
 command does not help: the change that fires the trigger is the travel itself.
 
-**Fix:** The settle-window condition re-reads `d` live from the helper, falling back to
-`helper_ts_drive` when the helper is unreadable or carries no `d`.
+**Fix:** `live_helper_stamps` (action scope, next to `drive_contradicted`) parses `d` and `t`
+from the helper as stored when the run executes, falling back to the snapshot when the helper
+is unreadable. The settle window and all three stamp terms of `drive_contradicted` (Pattern BE)
+read `live_helper_ts_drive` / `live_helper_ts_write`. The counter-move term needs it as much
+as the window: on the snapshot it compared CCA's own travel with the *previous* target (a
+closing looks like a move away from "open") and reported it as manual. With the live stamp the
+report that fired the trigger predates the drive write, so `applies` is false. A state write
+that landed while the run queued (`t > d`) keeps the suppression, as Pattern BE demands.
+The harness hid this race rather than exposing it once it stepped in 20 s (`6587bd5`).
 
-**Rule:** Same family as Pattern AQ and BD: under `mode: queued`, a comparison with something
+**Rule:** Same family as Pattern AQ, BD and BH: under `mode: queued`, a comparison with something
 an earlier run writes needs a live read at the point of use.
-Tests: `tests/test_manual_detection_drive_window.py::TestSettleWindowReadsTheLastDriveLive`.
+Tests: `tests/test_manual_detection_drive_window.py::TestQueuedManualRunReadsTheStampsLive`.
 
 ---

@@ -24,6 +24,7 @@ All templates are extracted verbatim from the blueprint, so these tests exercise
 the real logic rather than a copy of it.
 """
 import datetime
+import json
 import pathlib
 import re
 import types
@@ -109,6 +110,7 @@ def _env(entity_states: dict | None = None, last_changed: dict | None = None,
     )
     env.filters["timestamp_custom"] = timestamp_custom
     env.filters["as_timestamp"] = env.globals["as_timestamp"]
+    env.filters["from_json"] = lambda v, default=None: json.loads(v)
     env.filters["regex_match"] = lambda v, p, ignorecase=False: re.match(p, str(v)) is not None
     env.filters["regex_search"] = lambda v, p, ignorecase=False: re.search(p, str(v)) is not None
     env.tests["match"] = lambda v, p, ignorecase=False: re.match(p, str(v)) is not None
@@ -1245,6 +1247,7 @@ def _recovery_log_context(**over) -> dict:
         helper_state_force="non", live_force="non", helper_state_shade=False,
         recovered_shade=False, helper_state_pending="non", new_pending="non",
         pending_is_stale=False, recovered_state="opn", target_position=100,
+        live_schedule_claim={"opening": False, "closing": False},
     )
     ctx.update(over)
     return ctx
@@ -1569,6 +1572,7 @@ class TestRecoveredPending:
     def _run(self, **over):
         base = dict(
             recovery_catch_up=True,
+            caught_up_opening=False,
             is_shading_enabled=True,
             helper_state_pending="non",
             pending_is_stale=False,

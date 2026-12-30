@@ -163,7 +163,13 @@ can only *prevent* a wrong one. That single rule places all three pieces:
   there *is* a trace and a helper write on a resumed run, and the first regular trigger
   within ~60 s of the resume is consumed by the gate's `stop:` (it cannot hand control
   back to the dispatch — `helper_json` and everything derived from it was rendered
-  before the write). Two corner costs of that claim, both accepted: a shading pending
+  before the write). **Exception since #751 (Bug Pattern BG): a claimed live
+  opening/closing trigger is not consumed.** `live_schedule_claim` lets its base flip
+  pass the shared `base_gates` and `live_schedule_flip` lets the run drive, with the
+  opt-in off — a live schedule event is no replay of the outage, and the "~60 s" only
+  holds while the resume prompt is prompt (in #751 it was missing for 59 minutes and
+  the claim ate the ultimate opening time). Every other claimed trigger is still
+  consumed. Two corner costs of that claim, both accepted: a shading pending
   whose `ts.due` elapses between the trigger attach and the resume fire reads as stale —
   with the opt-in on it is re-armed (execution delayed by one waiting period), with it
   off it is cleared and that shading waits for the next condition crossing. And the
@@ -440,6 +446,24 @@ A blocked automation **silently loses** every event of the outage: time/calendar
 
 **The last source to return performs the recalculation.** A source returning early fires `t_recovery`, but while any *critical* entity is still missing, the gate stops that run — so the run that survives is the one after the last critical entity is back. Runs triggered by a later-returning *condition-only* source are not suppressed either: they re-run the recovery gate with fresh data (idempotent — the drive is a no-op via the `cover_move_action` tolerance guard, and an already-armed pending is preserved rather than re-armed). `max:` is 25 because a restart can queue one run per recovering source (18) plus normal traffic, and dropping one would drop exactly the run that had the data.
 
+**The recovery re-reads the helper before it decides (#749, Bug Pattern BH).** `helper_json`
+and everything derived from it is rendered when the run is *triggered*; under `mode: queued`
+the recovery may execute after another run has written the helper (the 30 s settle of a source
+trigger regularly ends while the drive that caused the dropout is still running). The first
+steps of the recovery body therefore parse the live helper (`recovery_helper`, snapshot
+fallback for an invalid or pre-v6 value, same rule as `helper_update`) and re-assign the helper
+inputs the body consumes: `helper_state_base/shade/pending/window/force/manual` and
+`helper_ts_open/close/pending_due/pending_arm`. `recovery_superseded` (live `t` newer than the
+snapshot's, and not this run's own `helper_repair` write) additionally retires the two claims
+an intervening write consumes: `stale_day`, and `override_expired` unless the live helper still
+carries the same `man: 1` / `ts.man`. The trace line names it
+`(queued behind another run, status re-read)`. **Any new helper-derived input of the recovery
+body has to be added to the re-base step** - a variable rendered before it (the top-level
+block, the pre-dispatch `variables:`) stays on the snapshot. Known and accepted on the
+snapshot: the classification flags (`automation_resumed`, `is_restart_run`,
+`recovery_catch_up`), `base_gates`, `shading_once_guard_ok` and the unreadable-entity fallback
+of `live_force`. Tests: `TestIssue749QueuedRecoveryReadsTheLiveHelper`.
+
 **What the recovery gate restores:**
 
 - `recovered_base` — base state re-derived from the schedule/calendar (`is_evening_phase` / `is_daytime_phase`), **plus the night clause** (CCA 2026.07.13 V6): both phases compare against *today's* times, so between midnight and the opening time both are false — but the night is the previous evening continued. With `is_down_enabled` and `now` before today's opening start (time field, or `calendar_open_start` when calendar-controlled), `recovered_base` is `'cls'`. Without the clause, a closing swallowed the evening before (e.g. shading was active, so `bas` stayed `'opn'`) made a 2-am restart drive the cover **open at night**: `stale_day` drops the shading, `recovered_state` becomes `'opn'`, and the user's `auto_up_action` fires too. Gated on `is_down_enabled` (no closing schedule → do not invent one); falls back to the helper base when the calendar boundary is unknown (`calendar_open_start is none`). The boundaries are available here because the calendar-load gate matches `t_recovery`/`automation_resumed` (Bug Pattern T, third recurrence).
@@ -448,7 +472,7 @@ A blocked automation **silently loses** every event of the outage: time/calendar
 - `res` — re-read from `state_resident` and **persisted**. The resident handler's trigger was swallowed by the outage, so nothing else corrects `res` — and `res` is exactly the value `state_resident` falls back to on the *next* dropout. Leaving it stale poisons that fallback.
 - `recovered_state` — **mirrors `effective_state`, but on `new_base` and `live_force`**. A caught-up closing adds one branch-specific projection: when its tilted VENT leaf is refused by `auto_ventilate_condition`, `recovered_cascade_window` becomes `'cls'` for target selection so C-B falls through to C-E. Every other recovery keeps the real recovered window in the cascade; notably the shading-start ventilation floor has no live user-condition gate. The duplication is deliberate: `effective_state` reads `helper_json.bas`/`.frc`, which are exactly the stale values the recovery must correct, and HA templates cannot be parameterized. **Keep both in sync — every change to the `effective_state` cascade must be applied to `recovered_state` (Invariant 13).** `TestCascadeParity` renders both side by side; `TestRecoveredStateUsesRecoveredInputs` additionally feeds them *diverging* base/force, which parity by construction cannot see.
 - `recovered_pending` — shading is **re-evaluated**, not replayed: with `shd == 0` and `shading_start_warranted` (fresh forecast — the forecast-load gate matches `t_recovery` **and `automation_resumed`**, because the resumed-run backstop reaches this code through trigger ids the gate does not list; Bug Pattern T, #603) a start pending is armed; with `shd == 1` and `shading_end_conditions_met` an end pending is armed. Due/arm mirror the arming branches, including the pre-window deferral (Bug Patterns L/S). The existing execution triggers then take over — the recovery deliberately does **not** duplicate the shading execution.
-- A **stale pending** (`ts.due` already past) is cleared first: its execution trigger fired during the outage and was blocked, so there is no further `false → true` transition and it can never run. Leaving it armed would make the opening handler defer into a dead flow (Bug Pattern R/AG family).
+- A **stale pending** (`ts.due` already past) is cleared first: its execution trigger fired during the outage and was blocked, so there is no further `false → true` transition and it can never run. Leaving it armed would make the opening handler defer into a dead flow (Bug Pattern R/AG family). When the cleared pending is a **start** pending (`helper_state_pending == 'beg'`, not re-armed) and the recovered target is `opn`, the recovery also reconciles the held-back opening drive (`stale_opening_handoff`, Bug Pattern BF, #734): the pending may have been what `defer_to_shading` or the opening handler's skip branch deferred to, and its abort reconciliation can never run. This drive is not gated on `recovery_catch_up` (it completes a drive already decided before the pending died); every normal recovery gate — pause, force, manual override, ownership, the user's opening condition — still applies, and a `stale_day` cleanup or a lockout window does not take this path. Because a hygiene-only run never re-derives `bas` (both flips require `recovery_catch_up`), the handoff additionally consumes `base_gates.opening.schedule_ok` and `base_gates.opening.once_ok` — the gates of the live shading-start abort it stands in for. Without them a closing swallowed by the same outage leaves `bas: 'opn'` and the handoff would open the cover in the evening.
 - `defer_to_shading` — when a start pending is armed and the target would be `opn`, the drive is skipped and the shading execution does the movement (mirrors the #555 opening handler), **unless** the lockout window is open (Bug Pattern AG: the shading execution only stores the intent there and would never open the cover).
 - `defer_to_shading_end` — the end mirror (#674, Bug Pattern AW): when the recovery itself just armed an **end** pending (the end conditions already hold) and the target would be `shd`, the drive is skipped too — driving into the shading position would be reverted by the shading end one waiting period later (the visible case: an instance take-over pulls a fully open cover down to the shading depth for five minutes). A live force-shade keeps its own authority (`live_force == 'non'` clause). The helper write (shd kept, pending armed) is unaffected.
 - The **user's drive actions** (`auto_up_action`, `auto_down_action`, …) run on

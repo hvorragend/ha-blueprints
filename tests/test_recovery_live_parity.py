@@ -16,6 +16,7 @@ the shared apply-transition anchor. The Python below only assembles context and
 normalizes outcomes; the decisions come from the blueprint.
 """
 import ast
+import json
 import types
 
 import pytest
@@ -219,6 +220,11 @@ SCENARIO_DEFAULTS = dict(
 )
 
 
+HELPER_ENTITY = "input_text.cca_status"
+INVALID_STATES = ["", "unavailable", "unknown", "none", "None", "null", "query failed", []]
+SNAPSHOT_WRITE_TS = int(NOW_TS) - 600   # the helper's `t` when the run was triggered
+
+
 def _context(s: dict, trigger_id: str) -> tuple[dict, dict]:
     """Primitives plus every real projection both paths consume, rendered from the
     blueprint with the scenario's entity states."""
@@ -232,9 +238,18 @@ def _context(s: dict, trigger_id: str) -> tuple[dict, dict]:
     helper["ts"] = {"opn": s["helper_ts_open"], "cls": s["helper_ts_close"],
                     "shd": 0, "due": s["helper_ts_pending_due"],
                     "arm": s["helper_ts_pending_arm"], "man": s["helper_ts_man"]}
+    helper.update(v=6, t=SNAPSHOT_WRITE_TS, d=0)
+    # The stored helper as the recovery re-reads it when it finally executes. Equal to
+    # the trigger-time snapshot unless the scenario models a run that wrote in between.
+    live = s.get("live_helper")
+    entities[HELPER_ENTITY] = live if isinstance(live, str) else json.dumps(live or helper)
     ctx = {k: v for k, v in s.items()
-           if k not in ("brightness", "window", "helper")}
+           if k not in ("brightness", "window", "helper", "live_helper")}
+    ctx.setdefault("helper_repair", "non")
     ctx.update(
+        cover_status_helper=HELPER_ENTITY,
+        invalid_states=INVALID_STATES,
+        helper_ts_write=helper["t"],
         trigger=types.SimpleNamespace(id=trigger_id),
         default_brightness_sensor="sensor.bri",
         contact_window_opened="binary_sensor.opened",
@@ -258,6 +273,9 @@ def _context(s: dict, trigger_id: str) -> tuple[dict, dict]:
     )
     ctx["manual_allows_event"] = Runner(ctx, entities, {}).render(
         _top_var("manual_allows_event")
+    )
+    ctx["live_schedule_claim"] = Runner(ctx, entities, {}).render(
+        _top_var("live_schedule_claim")
     )
     for name in ("window_opened_now", "window_tilted_now", "window_any_now"):
         ctx[name] = Runner(ctx, entities, {}).render(_action_var(name))
@@ -360,10 +378,16 @@ def run_recovery(s: dict, verdicts: dict | None = None,
     runner = Runner(ctx, entities, verdicts or DEFAULT_VERDICTS)
     runner.run(_branch_body(RECOVERY))
     movement = _movement(runner.ctx, s)
+    # helper_update merges into the live helper, so that is the base of the outcome
     return {"entered": True,
             "new_base": runner.ctx["new_base"],
             "state": runner.ctx["recovered_state"],
-            "final": _resolved(runner.ctx, ctx["helper_json"], movement["moves"]),
+            "superseded": runner.ctx["recovery_superseded"],
+            "log_extra": runner.ctx["log_extra"],
+            "final": _resolved(runner.ctx,
+                               s["live_helper"] if isinstance(s.get("live_helper"), dict)
+                               else ctx["helper_json"],
+                               movement["moves"]),
             **movement}
 
 
@@ -1410,7 +1434,7 @@ class TestClosedEntryStructure:
         advances, recovery_up_condition_hold withholds the drive."""
         conds = self._flip("opening")["conditions"]
         assert conds == [
-            "{{ recovery_catch_up and recovered_base == 'opn' and helper_state_base != 'opn' }}",
+            "{{ (recovery_catch_up or live_schedule_claim.opening) and recovered_base == 'opn' and helper_state_base != 'opn' }}",
             "{{ base_gates.opening.schedule_ok }}",
             "{{ base_gates.opening.once_ok }}",
         ]
@@ -1420,7 +1444,7 @@ class TestClosedEntryStructure:
         state advances, recovery_down_condition_hold withholds the drive."""
         conds = self._flip("closing")["conditions"]
         assert conds == [
-            "{{ recovery_catch_up and recovered_base == 'cls' and helper_state_base != 'cls' }}",
+            "{{ (recovery_catch_up or live_schedule_claim.closing) and recovered_base == 'cls' and helper_state_base != 'cls' }}",
             "{{ not is_evening_phase or base_gates.closing.schedule_ok }}",
             "{{ base_gates.closing.once_ok }}",
         ]
@@ -1752,3 +1776,434 @@ class TestIssue698ClosingConditionRefused:
         gates = _action_var("base_gates")
         for direction in ("opening", "closing"):
             assert set(gates[direction]) == {"override_ok", "once_ok", "schedule_ok"}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# #734: a stale shading-start pending was deferring an opening. The recovery
+# clears it (hygiene is never gated on the catch-up opt-in), but clearing it
+# must not drop the held-back open drive the way the shading execution's abort
+# reconciles it. Without this the cover stayed at the manual position all day
+# because `bas` already read 'opn' and no opening trigger fires again.
+# ════════════════════════════════════════════════════════════════════════════
+class TestIssue734StaleDeferredOpening:
+    """Manual-override reset at 81 % with shading start plausible: the reset
+    defers its opening to the shade-start pending. The pending only retries,
+    and a restart clears it as stale on a hygiene-only run. The open target
+    must still be reconciled."""
+
+    MORNING_TS = int(NOW_TS - 8 * 3600)
+    MANUAL_TS = int(NOW_TS - 2 * 3600)
+
+    def _day(self, **over):
+        base = dict(
+            brightness="5000",
+            is_opening_phase=False,
+            is_daytime_phase=True,
+            is_closing_phase=False,
+            is_evening_phase=False,
+            is_time_up_late=False,
+            helper_ts_open=self.MORNING_TS,
+            helper_ts_man=self.MANUAL_TS,
+            current_position=81,
+        )
+        base.update(over)
+        return scenario(**base)
+
+    def test_the_reset_defers_the_open_drive_to_the_armed_pending(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "non", "man": 1},
+            override_expired=True,
+            manual_reset_event=True,
+            is_manual_reset_recovery_enabled=True,
+            shading_start_warranted=True,
+        )
+        reset = run_recovery(s, trigger_id="t_reset_timeout")
+        assert reset["state"] == "opn"
+        assert reset["moves"] is False
+        assert reset["final"]["pnd"] == "beg"
+        assert reset["final"]["ts_due"] == int(NOW_TS) + s["shading_waitingtime_start"]
+        assert reset["final"]["bas"] == "opn"
+
+    def test_clearing_the_stale_pending_reconciles_the_open_target(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["final"]["ts_due"] == 0
+        assert recovered["state"] == "opn"
+        assert recovered["moves"] is True
+        assert recovered["target"] == 100
+        assert recovered["action_set"] == "up"
+
+    def test_the_cleared_pending_moves_nothing_when_the_cover_is_already_open(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            current_position=100,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is False
+
+    def test_a_live_manual_override_still_holds_the_cleared_pending(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 1},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is False
+
+    def test_hygiene_only_clears_even_a_still_warranted_start_and_reconciles_open(self):
+        # Arming a fresh pending is a catch-up (gated on recovery_catch_up), so a
+        # hygiene-only run clears the dead pending without re-arming it - and the
+        # released opening is driven open instead of waiting for a trigger that will
+        # not fire again (latching start conditions produce no new edge).
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is True and recovered["target"] == 100
+
+    def test_a_caught_up_recovery_re_arms_a_warranted_start_instead_of_driving(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=True,
+            shading_start_warranted=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "beg"
+        assert recovered["final"]["ts_due"] == int(NOW_TS) + s["shading_waitingtime_start"]
+        assert recovered["moves"] is False
+
+    def _stale_handoff(self, **over):
+        base = dict(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        base.update(over)
+        return self._day(**base)
+
+    def test_no_handoff_after_the_closing_time(self):
+        # The outage also swallowed the closing. A hygiene-only run never re-derives
+        # bas, so it still reads 'opn' - the handoff must not open the cover at night.
+        s = self._stale_handoff(
+            current_position=0,
+            brightness="10",
+            is_daytime_phase=False,
+            is_closing_phase=True,
+            is_evening_phase=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["final"]["bas"] == "opn"
+        assert recovered["moves"] is False
+
+    def test_no_handoff_when_opening_once_per_day_forbids_it(self):
+        # Mirrors the live abort: opened today, moved by hand afterwards.
+        s = self._stale_handoff(
+            prevent_flags=dict(SCENARIO_DEFAULTS["prevent_flags"],
+                               opening_multiple_times=True),
+            helper_ts_open=int(NOW_TS) - 3 * 3600,
+            helper_ts_man=int(NOW_TS) - 2 * 3600,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is False
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Issue #751 - a live opening/closing trigger claimed by the recovery gate.
+# With the catch-up off ('never', or 'outage' on a restart) the claimed run was
+# hygiene-only and its stop: consumed the trigger: the ultimate opening time
+# fired once, into a resumed automation, and the cover stayed closed. A live
+# schedule event is not a replay of the outage - its flip and drive run behind
+# the shared live gates, whatever the catch-up setting says.
+# ════════════════════════════════════════════════════════════════════════════
+class TestIssue751LiveScheduleClaim:
+    FLIP_FIELDS = ("bas", "shd", "pnd", "man", "ts_opn", "ts_cls", "ts_due", "ts_arm")
+
+    def _late_morning(self, **over):
+        base = dict(
+            brightness="40",                # environment still refuses
+            is_opening_phase=False, is_daytime_phase=True,
+            is_closing_phase=False, is_evening_phase=False,
+            is_time_up_late=True,
+            helper={"bas": "cls"}, current_position=0,
+            recovery_catch_up=False, automation_resumed=True, is_restart_run=True,
+        )
+        base.update(over)
+        return scenario(**base)
+
+    def _evening(self, **over):
+        base = dict(
+            brightness="10", is_time_down_late=True,
+            helper={"bas": "opn"}, current_position=100,
+            recovery_catch_up=False, automation_resumed=True, is_restart_run=True,
+        )
+        base.update(over)
+        return scenario(**base)
+
+    def _assert_like_live(self, s, direction, trigger_id):
+        live = run_live(s, direction)
+        claimed = run_recovery(s, trigger_id=trigger_id)
+        assert live["entered"] and live["moves"]
+        assert claimed["moves"] and claimed["target"] == live["target"]
+        assert claimed["action_set"] == live["action_set"]
+        for field in self.FLIP_FIELDS:
+            assert claimed["final"][field] == live["final"][field], field
+        return claimed
+
+    @pytest.mark.parametrize("trigger_id,opening,closing", [
+        ("t_open_1", True, False), ("t_open_2", True, False),
+        ("t_open_5", True, False), ("t_close_2", False, True),
+        ("t_calendar_event_start", True, True),
+        ("t_recovery", False, False), ("t_automation_reloaded", False, False),
+        ("t_shading_start_pending_1", False, False), ("t_reset_timeout", False, False),
+    ])
+    def test_the_claim_matches_exactly_the_live_entry_ids(self, trigger_id, opening, closing):
+        claim = Runner({"trigger": types.SimpleNamespace(id=trigger_id)}, {}, {}).render(
+            _top_var("live_schedule_claim"))
+        assert claim == {"opening": opening, "closing": closing}
+
+    def test_the_claimed_ultimate_opening_opens_like_live(self):
+        """The exact #751 trace: t_open_2 at the late time, catch-up 'never'."""
+        claimed = self._assert_like_live(self._late_morning(), "opening", "t_open_2")
+        assert claimed["new_base"] == "opn" and claimed["target"] == 100
+
+    def test_the_claimed_ultimate_closing_closes_like_live(self):
+        claimed = self._assert_like_live(self._evening(), "closing", "t_close_2")
+        assert claimed["new_base"] == "cls" and claimed["target"] == 0
+
+    def test_a_recovery_prompt_stays_hygiene_only(self):
+        """Only a live schedule event earns the flip - the resume prompt itself
+        still honours the catch-up setting."""
+        for trigger_id in ("t_recovery", "t_automation_reloaded"):
+            run = run_recovery(self._late_morning(), trigger_id=trigger_id)
+            assert run["new_base"] == "cls" and run["moves"] is False
+
+    def test_the_live_gates_still_refuse_an_early_dark_morning(self):
+        s = self._late_morning(is_opening_phase=True, is_time_up_late=False)
+        assert run_live(s, "opening")["entered"] is False
+        claimed = run_recovery(s, trigger_id="t_open_1")
+        assert claimed["new_base"] == "cls" and claimed["moves"] is False
+
+    def test_the_claim_is_direction_bound(self):
+        """A claimed closing trigger never opens (and vice versa), even when the
+        schedule says the other base."""
+        opened = run_recovery(self._late_morning(), trigger_id="t_close_5")
+        assert opened["new_base"] == "cls" and opened["moves"] is False
+        closed = run_recovery(self._evening(), trigger_id="t_open_5")
+        assert closed["new_base"] == "opn" and closed["moves"] is False
+
+    def test_no_flip_means_no_reposition(self):
+        """With the base already current the claimed run stays hygiene-only: a
+        cover away from its target is not repositioned without the opt-in."""
+        s = self._late_morning(helper={"bas": "opn"}, current_position=40)
+        claimed = run_recovery(s, trigger_id="t_open_2")
+        assert claimed["new_base"] == "opn" and claimed["moves"] is False
+
+    def test_the_manual_ignore_option_keeps_the_flip_state_only(self):
+        s = self._late_morning(
+            helper={"bas": "cls", "man": 1},
+            override_flags=dict(SCENARIO_DEFAULTS["override_flags"], opening=True))
+        live = run_live(s, "opening")
+        claimed = run_recovery(s, trigger_id="t_open_2")
+        assert live["final"]["bas"] == claimed["final"]["bas"] == "opn"
+        assert live["moves"] is False and claimed["moves"] is False
+        assert claimed["final"]["man"] == 1
+
+    def test_a_warranted_shading_is_armed_instead_of_opening(self):
+        """Mirrors the live O-A handoff: the claimed opening defers to the pending."""
+        s = self._late_morning(shading_start_warranted=True)
+        claimed = run_recovery(s, trigger_id="t_open_2")
+        assert claimed["final"]["bas"] == "opn" and claimed["final"]["pnd"] == "beg"
+        assert claimed["moves"] is False
+
+    def test_a_claimed_closing_arms_no_shading(self):
+        s = self._evening(shading_start_warranted=True)
+        claimed = run_recovery(s, trigger_id="t_close_2")
+        assert claimed["final"]["bas"] == "cls" and claimed["final"]["pnd"] == "non"
+        assert claimed["moves"] and claimed["target"] == 0
+
+
+class TestIssue749QueuedRecoveryReadsTheLiveHelper:
+    """`mode: queued`: helper_json is rendered when a run is TRIGGERED. A recovery
+    that waits behind another run must decide and persist on the helper as that
+    run left it, not on its own trigger-time snapshot (Bug Pattern BH)."""
+
+    WRITTEN_TS = int(NOW_TS) - 1          # the run ahead wrote one second ago
+    OLD_CLOSE_TS = int(NOW_TS) - 70000
+
+    @staticmethod
+    def _live(ts=None, **fields) -> dict:
+        helper = dict(bas="opn", shd=0, pnd="non", win="cls", frc="non", res=0, man=0)
+        helper.update(fields)
+        helper["ts"] = dict({"opn": 0, "cls": 0, "shd": 0, "due": 0, "arm": 0, "man": 0},
+                            **(ts or {}))
+        helper.update(v=6, t=TestIssue749QueuedRecoveryReadsTheLiveHelper.WRITTEN_TS,
+                      d=TestIssue749QueuedRecoveryReadsTheLiveHelper.WRITTEN_TS)
+        return helper
+
+    @staticmethod
+    def _day(**over):
+        base = dict(brightness="5000", is_opening_phase=False, is_daytime_phase=True,
+                    is_closing_phase=False, is_evening_phase=False,
+                    helper_ts_open=int(NOW_TS) - 8 * 3600)
+        base.update(over)
+        return scenario(**base)
+
+    def test_the_reported_evening_keeps_the_closing_the_run_ahead_wrote(self):
+        """#749: the closing run writes bas 'cls'; the hygiene-only recovery queued
+        behind it was triggered while the helper still said 'opn'."""
+        s = scenario(
+            helper={"bas": "opn"}, helper_ts_close=self.OLD_CLOSE_TS,
+            live_helper=self._live(bas="cls", ts={"cls": self.WRITTEN_TS}),
+            recovery_catch_up=False, current_position=0,
+        )
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is True
+        assert recovered["final"]["bas"] == "cls"
+        assert recovered["final"]["ts_cls"] == self.WRITTEN_TS
+        assert recovered["moves"] is False
+        assert "queued behind another run" in recovered["log_extra"]
+
+    def test_a_shading_the_run_ahead_started_is_not_driven_open_again(self):
+        """The snapshot still shows the start pending the execution ahead consumed.
+        Read as stale it would clear it and hand the 'held-back' opening over (#734)."""
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg"},
+            helper_ts_pending_due=int(NOW_TS) - 45,
+            helper_ts_pending_arm=int(NOW_TS) - 345,
+            live_helper=self._live(shd=1, ts={"opn": int(NOW_TS) - 8 * 3600,
+                                              "shd": self.WRITTEN_TS}),
+            recovery_catch_up=False, current_position=20,
+        )
+        recovered = run_recovery(s)
+        assert recovered["state"] == "shd"
+        assert recovered["moves"] is False
+        assert recovered["final"]["shd"] == 1
+        assert recovered["final"]["pnd"] == "non"
+
+    def test_a_catch_up_does_not_arm_the_consumed_start_pending_again(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg"},
+            helper_ts_pending_due=int(NOW_TS) - 45,
+            helper_ts_pending_arm=int(NOW_TS) - 345,
+            live_helper=self._live(shd=1, ts={"opn": int(NOW_TS) - 8 * 3600,
+                                              "shd": self.WRITTEN_TS}),
+            recovery_catch_up=True, shading_start_warranted=True, current_position=20,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["shd"] == 1
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["final"]["ts_due"] == 0
+        assert recovered["moves"] is False
+
+    def test_a_pending_the_run_ahead_armed_keeps_its_due_time(self):
+        due, arm = int(NOW_TS) + 250, int(NOW_TS) - 50
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "non"},
+            live_helper=self._live(pnd="beg", ts={"due": due, "arm": arm}),
+            recovery_catch_up=True, shading_start_warranted=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "beg"
+        assert recovered["final"]["ts_due"] == due
+        assert recovered["final"]["ts_arm"] == arm
+
+    def test_the_stale_day_claim_is_consumed_by_the_write_ahead(self):
+        """Today's shading, written by the run ahead, is not yesterday's leftover."""
+        s = self._day(
+            helper={"bas": "opn", "shd": 1}, stale_day=True,
+            live_helper=self._live(shd=1, ts={"opn": self.WRITTEN_TS,
+                                              "shd": self.WRITTEN_TS}),
+            recovery_catch_up=False, current_position=20,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["shd"] == 1
+        assert recovered["final"]["ts_opn"] == self.WRITTEN_TS
+
+    def test_an_unqueued_run_still_cleans_a_stale_day(self):
+        s = self._day(helper={"bas": "opn", "shd": 1}, stale_day=True,
+                      recovery_catch_up=False)
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is False
+        assert recovered["final"]["shd"] == 0
+        assert recovered["final"]["ts_opn"] == 0
+        assert "queued behind another run" not in recovered["log_extra"]
+
+    @pytest.mark.parametrize("live_man,live_ts_man,expected_man", [
+        (1, 5000, 0),     # the same override, still expired: cleared
+        (1, 9000, 1),     # re-stamped by the run ahead: a new intervention, kept
+        (0, 5000, 0),     # already cleared by the run ahead
+    ])
+    def test_only_the_override_that_expired_is_cleared(self, live_man, live_ts_man,
+                                                       expected_man):
+        s = self._day(
+            helper={"bas": "opn", "man": 1}, helper_ts_man=5000, override_expired=True,
+            live_helper=self._live(man=live_man, ts={"man": live_ts_man}),
+            recovery_catch_up=False,
+        )
+        assert run_recovery(s)["final"]["man"] == expected_man
+
+    def test_this_runs_own_helper_repair_is_not_a_run_ahead(self):
+        s = self._day(helper={"bas": "opn", "shd": 1}, stale_day=True,
+                      helper_repair="cleaned",
+                      live_helper=self._live(shd=1), recovery_catch_up=False)
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is False
+        assert recovered["final"]["shd"] == 0
+
+    @pytest.mark.parametrize("live", ["unavailable", '{"open":{"a":1,"t":0},"v":5}'])
+    def test_an_unreadable_live_helper_falls_back_to_the_snapshot(self, live):
+        s = scenario(helper={"bas": "opn"}, helper_ts_close=self.OLD_CLOSE_TS,
+                     live_helper=live, recovery_catch_up=False)
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is False
+        assert recovered["final"]["bas"] == "opn"
+        assert recovered["final"]["ts_cls"] == self.OLD_CLOSE_TS
+
+    def test_the_re_read_precedes_every_decision_of_the_recovery(self):
+        """Structural pin: nothing in the recovery body may read a helper input
+        before the re-base step has replaced it."""
+        body = _branch_body(RECOVERY)
+        aliases = [step.get("alias") for step in body[:3]]
+        assert aliases[0] == "Recovery: re-read the status helper"
+        assert aliases[2] == "Recovery: re-base the helper inputs on the live helper"
+        rebased = set(body[2]["variables"])
+        assert {"helper_state_base", "helper_state_shade", "helper_state_pending",
+                "helper_ts_open", "helper_ts_close", "helper_ts_pending_due",
+                "helper_ts_pending_arm", "helper_state_manual", "stale_day",
+                "override_expired"} <= rebased

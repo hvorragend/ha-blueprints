@@ -314,49 +314,331 @@ class TestHelperLengthBudget:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# #743 / Bug Pattern BF: the manual run queues behind the drive that caused its
-# trigger - its own helper snapshot predates that drive's `d` stamp
+# Bug Pattern BE: inside the drive settle window a counter-move against CCA's
+# own movement still counts as manual
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class TestSettleWindowReadsTheLastDriveLive:
-    DRIVE_TIME = 90
-    LONG_AGO = NOW_TS - 6 * 3600
+def _drive_contradicted_template() -> str:
+    step = _walk(
+        BP,
+        lambda n: isinstance(n, dict) and "drive_contradicted" in n and "state_targets" in n,
+    )
+    assert step is not None, "drive_contradicted must sit next to state_targets"
+    return step["drive_contradicted"]
 
-    def _detects(self, live: str, snapshot_d: int, helper=HELPER_ENTITY) -> bool:
-        condition = next(
-            str(c) for c in _find_branch_by_alias(MANUAL_BRANCH_ALIAS)["conditions"]
-            if "drive_time" in str(c)
+
+def _is_number(value) -> bool:
+    """HA's is_number: numeric strings count, bool/None/nan/inf do not."""
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return number == number and number not in (float("inf"), float("-inf"))
+
+
+def _as_timestamp(value, default=None):
+    if isinstance(value, datetime.datetime):
+        return value.timestamp()
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+BLIND = "cover.test"
+DRIVE_TS = NOW_TS - 100  # CCA dispatched 100 s ago: inside the default 150 s window
+STATE_TARGETS = {
+    "lock": {"target": 100}, "opn": {"target": 100}, "vnt": {"target": 20},
+    "shd": {"target": 30}, "cls": {"target": 0},
+}
+
+
+def _report(state: str, pos, at: int, source: str = "current_position_attr") -> dict:
+    stamp = datetime.datetime.fromtimestamp(at)
+    if source == "custom_sensor":
+        return {"state": str(pos), "attributes": {}, "last_updated": stamp}
+    attr = "position" if source == "position_attr" else "current_position"
+    return {"state": state, "attributes": {attr: pos}, "last_updated": stamp}
+
+
+def _scenario(from_state, from_pos, to_state, to_pos, *, live="open", target_state="cls",
+              tolerance=0, report_at=DRIVE_TS + 40, drive_ts=DRIVE_TS, write_ts=None,
+              source="current_position_attr", trigger_id="t_manual_position",
+              now_ts=NOW_TS, custom_only=False, live_drive_ts=None,
+              live_write_ts=None) -> dict:
+    attr = "position" if source == "position_attr" else "current_position"
+    return {
+        "trigger": {
+            "id": trigger_id,
+            "attribute": attr,
+            "from_state": _report(from_state, from_pos, report_at - 5, source),
+            "to_state": _report(to_state, to_pos, report_at, source),
+        },
+        "live": live,
+        "now_ts": now_ts,
+        "blind": BLIND,
+        "position_source": source,
+        "position_tolerance": tolerance,
+        "tilt_position_tolerance": 0,
+        "state_targets": STATE_TARGETS,
+        "effective_state": target_state,
+        "helper_ts_drive": drive_ts,
+        "helper_ts_write": drive_ts if write_ts is None else write_ts,
+        "live_helper_ts_drive": drive_ts if live_drive_ts is None else live_drive_ts,
+        "live_helper_ts_write": (drive_ts if write_ts is None else write_ts)
+                                if live_write_ts is None else live_write_ts,
+        "drive_time": 90,
+        "in_reset_override_position": False,
+        "helper_state_manual": False,
+        "invalid_states": INVALID_STATES,
+        "prevent_flags": {"default_cover_actions": custom_only},
+    }
+
+
+def _env(scenario: dict) -> jinja2.Environment:
+    env = jinja2.Environment(undefined=jinja2.Undefined)
+    env.globals["states"] = lambda entity_id: scenario["live"] if entity_id == BLIND else "unknown"
+    env.globals["now"] = lambda: datetime.datetime.fromtimestamp(scenario["now_ts"])
+    env.globals["as_timestamp"] = _as_timestamp
+    env.globals["is_number"] = _is_number
+    env.filters["abs"] = abs
+    return env
+
+
+def _contradicted(scenario: dict) -> bool:
+    rendered = _env(scenario).from_string(_drive_contradicted_template()).render(**scenario)
+    return rendered.strip() == "True"
+
+
+def _branch_passes(scenario: dict) -> bool:
+    """All conditions of the real manual-detection branch, with the real
+    drive_contradicted rendered first (as HA does for action variables)."""
+    variables = dict(scenario, drive_contradicted=_contradicted(scenario))
+    env = _env(scenario)
+
+    def evaluate(cond) -> bool:
+        if isinstance(cond, dict):
+            if "or" in cond:
+                return any(evaluate(c) for c in cond["or"])
+            if "and" in cond:
+                return all(evaluate(c) for c in cond["and"])
+            raise AssertionError(f"unsupported condition node: {cond!r}")
+        text = cond.strip()
+        if text.startswith("{{") and text.endswith("}}"):
+            text = text[2:-2]
+        return env.from_string("{{ " + text + " }}").render(**variables).strip() == "True"
+
+    return all(evaluate(c) for c in _find_branch_by_alias(MANUAL_BRANCH_ALIAS)["conditions"])
+
+
+class TestCounterMoveInsideDriveWindow:
+    # The two field reports (KNX, CCA closing to 0)
+
+    def test_raised_by_hand_after_ccas_close_is_manual(self):
+        """Closed by CCA, 17 s later raised by wall button: open 1 -> opening 2
+        -> open 98; the final report is 2 -> 98."""
+        assert _branch_passes(_scenario("opening", 2, "open", 98))
+
+    def test_stopped_then_raised_by_hand_is_manual(self):
+        """CCA's close stopped at 10 %, raised 12 s later: opening 10 -> open 100."""
+        assert _branch_passes(_scenario("opening", 10, "open", 100))
+
+    def test_counter_move_while_opening_is_manual(self):
+        assert _branch_passes(_scenario("closing", 60, "closed", 0, target_state="opn"))
+
+    # No stop rule: coming to rest short of the target is not distinguishable
+    # from CCA's own arrival on an actuator that lands a few percent off
+
+    @pytest.mark.parametrize(
+        ("from_state", "from_pos", "to_state", "to_pos", "live", "target_state"),
+        [
+            ("closing", 40, "open", 33, "open", "shd"),     # multi-report, 3 % short
+            ("closing", 100, "open", 33, "open", "shd"),    # single report, 3 % short
+            ("opening", 60, "open", 97, "open", "opn"),     # opening ends at 97
+            ("closing", 31, "open", 25, "open", "shd"),     # 5 % overshoot
+            ("closing", 20, "open", 10, "open", "cls"),     # stopped by hand at 10 %
+            ("closing", 20, "closing", 10, "open", "cls"),  # same, state flips later (KNX)
+            ("opening", 40, "open", 55, "open", "opn"),     # stopped by hand while opening
+            ("closing", 100, "closed", 0, "closed", "shd"), # driven on past the target
+        ],
+    )
+    def test_rest_off_the_target_is_not_manual(self, from_state, from_pos, to_state, to_pos,
+                                               live, target_state):
+        assert not _branch_passes(
+            _scenario(from_state, from_pos, to_state, to_pos, live=live, target_state=target_state)
         )
-        env = _make_env({HELPER_ENTITY: live})
-        rendered = env.from_string(condition).render(
-            cover_status_helper=helper, invalid_states=INVALID_STATES,
-            helper_ts_drive=snapshot_d, drive_time=self.DRIVE_TIME,
+
+    # Custom-only cover actions: the travel of the user's action is unknown
+
+    def test_custom_only_actions_keep_the_plain_window(self):
+        """A script closes fully and runs back to 10 % to turn the slats."""
+        assert not _branch_passes(_scenario("opening", 0, "open", 10, custom_only=True))
+        assert not _branch_passes(_scenario("opening", 2, "open", 98, custom_only=True))
+
+    # CCA's own movement is never manual
+
+    @pytest.mark.parametrize(
+        ("from_state", "from_pos", "to_state", "to_pos", "live", "target_state"),
+        [
+            ("closing", 60, "closing", 40, "closing", "cls"),  # progress, still travelling
+            ("closing", 3, "closed", 0, "closed", "cls"),      # arrival
+            ("closing", 100, "closed", 0, "closed", "cls"),    # single-report arrival
+            ("closed", 0, "open", 1, "open", "cls"),           # end-position jitter
+            ("closed", 0, "open", 2, "open", "cls"),           # jitter at the 2 % floor
+            ("closing", 4, "open", 2, "open", "cls"),          # rests 2 % off the end
+            ("opening", 40, "opening", 60, "opening", "opn"),  # progress, opening
+            ("opening", 97, "open", 100, "open", "opn"),       # arrival, opening
+            ("open", 100, "open", 99, "open", "opn"),          # jitter at the top
+            ("closing", 31, "open", 30, "open", "shd"),        # arrival mid-range
+            ("closing", 31, "open", 29, "open", "shd"),        # 1 % overshoot
+        ],
+    )
+    def test_own_movement_is_not_manual(self, from_state, from_pos, to_state, to_pos,
+                                        live, target_state):
+        assert not _branch_passes(
+            _scenario(from_state, from_pos, to_state, to_pos, live=live, target_state=target_state)
         )
-        return ast.literal_eval(rendered.strip())
 
-    @staticmethod
-    def _helper(d) -> str:
-        return json.dumps(dict(CURRENT_HELPER, d=d))
+    def test_position_tolerance_widens_the_margin(self):
+        assert not _branch_passes(_scenario("closed", 0, "open", 5, tolerance=5))
+        assert _branch_passes(_scenario("closed", 0, "open", 6, tolerance=5))
 
-    def test_a_drive_finished_while_queued_suppresses(self):
-        assert self._detects(self._helper(NOW_TS), self.LONG_AGO) is False
+    # Guards that keep the old suppression
 
-    def test_a_genuine_manual_change_is_still_detected(self):
-        assert self._detects(self._helper(self.LONG_AGO), self.LONG_AGO) is True
+    def test_report_before_the_dispatch_write_stays_suppressed(self):
+        """#614 ordering: a manual event that fired before CCA's dispatch but
+        executes after it was physically overridden by that movement."""
+        assert not _branch_passes(_scenario("opening", 2, "open", 98, report_at=DRIVE_TS - 10))
 
-    def test_the_window_ends_after_drive_time_plus_a_minute(self):
-        edge = NOW_TS - self.DRIVE_TIME - 60
-        assert self._detects(self._helper(edge), self.LONG_AGO) is False
-        assert self._detects(self._helper(edge - 1), self.LONG_AGO) is True
+    def test_state_write_since_the_drive_keeps_the_suppression(self):
+        """A non-driving write after the drive may have moved the projected
+        target - CCA's own arrival must not look like a stop short of it."""
+        assert not _branch_passes(
+            _scenario("closing", 40, "open", 30, target_state="cls", write_ts=DRIVE_TS + 20)
+        )
+
+    def test_unknown_target_keeps_the_suppression(self):
+        assert not _branch_passes(_scenario("opening", 2, "open", 98, target_state="non"))
+
+    def test_tilt_changes_keep_the_plain_window(self):
+        scenario = _scenario("opening", 2, "open", 98, trigger_id="t_manual_tilt")
+        scenario["trigger"]["from_state"]["attributes"]["current_tilt_position"] = 0
+        scenario["trigger"]["to_state"]["attributes"]["current_tilt_position"] = 100
+        assert not _branch_passes(scenario)
+
+    def test_position_attr_source(self):
+        assert _branch_passes(_scenario("opening", 10, "open", 100, source="position_attr"))
+        assert not _branch_passes(
+            _scenario("closing", 3, "closed", 0, live="closed", source="position_attr")
+        )
+
+    def test_custom_sensor_counter_move_only(self):
+        assert _branch_passes(_scenario(None, 2, None, 98, source="custom_sensor"))
+        assert not _branch_passes(_scenario(None, 20, None, 10, source="custom_sensor"))
+
+    # Outside the window nothing changes
+
+    def test_outside_the_window_detection_is_unchanged(self):
+        late = NOW_TS - DRIVE_TS + 200
+        assert _branch_passes(_scenario("open", 50, "open", 60, live="open", now_ts=NOW_TS + late))
+        assert _branch_passes(
+            _scenario("closing", 3, "closed", 0, live="closed", now_ts=DRIVE_TS + 151)
+        ), "outside the window even an arrival-shaped change counts, as before"
+
+    def test_variable_is_false_for_non_state_triggers(self):
+        scenario = _scenario("opening", 2, "open", 98)
+        scenario["trigger"] = {"id": "t_open_1"}
+        assert not _contradicted(scenario)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #743 / Bug Pattern BJ: a manual run queues behind the drive that caused its
+# trigger. Its helper snapshot predates that drive's stamp; the stamps are
+# re-read when the run executes.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _live_stamps(live, snapshot_d=111, snapshot_t=222, helper=HELPER_ENTITY) -> dict:
+    step = _walk(BP, lambda n: isinstance(n, dict) and "live_helper_stamps" in n)
+    assert "drive_contradicted" in step, "the stamps must sit next to their consumer"
+    keys = list(step)
+    assert keys.index("live_helper_stamps") < keys.index("live_helper_ts_drive") \
+        < keys.index("drive_contradicted"), "HA renders variables top to bottom"
+    env = _make_env({HELPER_ENTITY: live})
+    env.filters["from_json"] = lambda v, default=None: _from_json(v, default)
+    env.filters["int"] = lambda v, default=0: _int(v, default)
+    stamps = ast.literal_eval(env.from_string(step["live_helper_stamps"]).render(
+        cover_status_helper=helper, invalid_states=INVALID_STATES,
+        helper_ts_drive=snapshot_d, helper_ts_write=snapshot_t).strip())
+    for key, name in (("d", "live_helper_ts_drive"), ("t", "live_helper_ts_write")):
+        assert env.from_string(step[name]).render(live_helper_stamps=stamps).strip() == str(stamps[key])
+    return stamps
+
+
+def _from_json(value, default):
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class TestQueuedManualRunReadsTheStampsLive:
+    OLD_DRIVE = NOW_TS - 6 * 3600   # the snapshot: this morning's opening
+    OWN_DRIVE = NOW_TS - 1          # stamped by the run this one queued behind
+
+    def test_stamps_come_from_the_stored_helper(self):
+        assert _live_stamps(json.dumps(dict(CURRENT_HELPER, d=500, t=600))) == {"d": 500, "t": 600}
 
     @pytest.mark.parametrize("live", [
-        "unavailable", "unknown", "",
-        json.dumps({k: v for k, v in CURRENT_HELPER.items() if k != "d"}),
+        "unavailable", "unknown", "", "not json", "5",
+        json.dumps({k: v for k, v in CURRENT_HELPER.items() if k not in ("d", "t")}),
     ])
     def test_an_unusable_helper_falls_back_to_the_snapshot(self, live):
-        assert self._detects(live, NOW_TS) is False
-        assert self._detects(live, self.LONG_AGO) is True
+        assert _live_stamps(live) == {"d": 111, "t": 222}
 
     def test_without_a_helper(self):
-        assert self._detects("unknown", self.LONG_AGO, helper=[]) is True
+        assert _live_stamps("unknown", helper=[]) == {"d": 111, "t": 222}
+
+    def _own_travel(self, **overrides):
+        """CCA closes from open: the report that fires the trigger (100 -> 0)
+        predates the drive stamp; the snapshot still targets 'open'."""
+        return _scenario("closing", 100, "closed", 0, live="closed", target_state="opn",
+                         drive_ts=self.OLD_DRIVE, report_at=NOW_TS - 60, **overrides)
+
+    def test_the_snapshot_alone_reports_the_own_drive(self):
+        """The reported race: without the live stamps the branch passes."""
+        assert _branch_passes(self._own_travel())
+
+    def test_own_drive_finished_while_queued_is_not_manual(self):
+        assert not _branch_passes(self._own_travel(live_drive_ts=self.OWN_DRIVE,
+                                                   live_write_ts=self.OWN_DRIVE))
+
+    def test_own_tilt_travel_finished_while_queued_is_not_manual(self):
+        scenario = self._own_travel(live_drive_ts=self.OWN_DRIVE, live_write_ts=self.OWN_DRIVE,
+                                    trigger_id="t_manual_tilt")
+        scenario["trigger"]["from_state"]["attributes"]["current_tilt_position"] = 100
+        scenario["trigger"]["to_state"]["attributes"]["current_tilt_position"] = 0
+        assert not _branch_passes(scenario)
+        scenario["live_helper_ts_drive"] = scenario["live_helper_ts_write"] = self.OLD_DRIVE
+        assert _branch_passes(scenario), "a tilt change long after the last drive is manual"
+
+    def test_a_state_write_while_queued_keeps_the_suppression(self):
+        """Pattern BE: a write since the drive may have moved the target."""
+        assert not _branch_passes(_scenario("opening", 2, "open", 98, live_write_ts=DRIVE_TS + 20))
+
+    def test_no_consumer_reads_the_snapshot_stamps(self):
+        template = _drive_contradicted_template()
+        assert not re.search(r"(?<!live_)helper_ts_(drive|write)", template)
+        settle = next(str(c) for c in _find_branch_by_alias(MANUAL_BRANCH_ALIAS)["conditions"]
+                      if "drive_time" in str(c))
+        assert not re.search(r"(?<!live_)helper_ts_drive", settle)

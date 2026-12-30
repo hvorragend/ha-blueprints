@@ -183,9 +183,11 @@ midnight reset, and recovery of an expired override) remain explicit updates.
   user before-action and before cover/tilt stages separated by waits; raw tilt
   enters the same tilt check. Pure state syncs, blocked
   plans and tolerance no-ops never stamp it: the manual-detection settle window
-  keys off `d` (re-read live at decision time, `helper_ts_drive` is only the
-  fallback — Bug Pattern BF), and a stamp from a non-driving write
-  reopens the #614 blind window (Bug Pattern AP). No branch writes `d` through
+  keys off `d` as stored at decision time (`live_helper_ts_drive`, Bug Pattern
+  BJ — never the `helper_ts_drive` snapshot), and a stamp from a non-driving write
+  reopens the #614 blind window (Bug Pattern AP). Inside that window only a
+  position change that moves away from the dispatched target counts as manual
+  (`drive_contradicted`, Bug Pattern BE). No branch writes `d` through
   `update_values` — it is owned entirely by `helper_update`.
 
 ### ⚠️ Invariant 11: Mutual exclusivity of shading-start and shading-end pending

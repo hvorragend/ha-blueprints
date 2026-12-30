@@ -68,7 +68,12 @@ by every live consumer. Never copy either kind inline.
 each pinned): `or override_expired` on the override gates (R1), the closing
 night clause `not is_evening_phase or …` (previous evening's ultimate closing —
 no environment gate in the normal flow at night either), and the flip-direction
-condition (`recovery_catch_up and recovered_base == … and helper base != …`).
+condition (`(recovery_catch_up or live_schedule_claim.<direction>) and
+recovered_base == … and helper base != …`). The `live_schedule_claim` term (#751,
+Bug Pattern BG) is the claimed live opening/closing trigger itself: its flip is the
+live event, so it runs without the catch-up opt-in — `live_schedule_flip` then lets
+that run drive and, for an opening, arm the shading pending (the O-A mirror).
+`TestIssue751LiveScheduleClaim` pairs it against the live entry.
 
 **Why the flip may consume `schedule_ok` verbatim:** `recovered_base == 'opn'`
 implies `is_daytime_phase` and (phases are disjoint) `not is_evening_phase` —
