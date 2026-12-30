@@ -446,6 +446,24 @@ A blocked automation **silently loses** every event of the outage: time/calendar
 
 **The last source to return performs the recalculation.** A source returning early fires `t_recovery`, but while any *critical* entity is still missing, the gate stops that run — so the run that survives is the one after the last critical entity is back. Runs triggered by a later-returning *condition-only* source are not suppressed either: they re-run the recovery gate with fresh data (idempotent — the drive is a no-op via the `cover_move_action` tolerance guard, and an already-armed pending is preserved rather than re-armed). `max:` is 25 because a restart can queue one run per recovering source (18) plus normal traffic, and dropping one would drop exactly the run that had the data.
 
+**The recovery re-reads the helper before it decides (#749, Bug Pattern BH).** `helper_json`
+and everything derived from it is rendered when the run is *triggered*; under `mode: queued`
+the recovery may execute after another run has written the helper (the 30 s settle of a source
+trigger regularly ends while the drive that caused the dropout is still running). The first
+steps of the recovery body therefore parse the live helper (`recovery_helper`, snapshot
+fallback for an invalid or pre-v6 value, same rule as `helper_update`) and re-assign the helper
+inputs the body consumes: `helper_state_base/shade/pending/window/force/manual` and
+`helper_ts_open/close/pending_due/pending_arm`. `recovery_superseded` (live `t` newer than the
+snapshot's, and not this run's own `helper_repair` write) additionally retires the two claims
+an intervening write consumes: `stale_day`, and `override_expired` unless the live helper still
+carries the same `man: 1` / `ts.man`. The trace line names it
+`(queued behind another run, status re-read)`. **Any new helper-derived input of the recovery
+body has to be added to the re-base step** - a variable rendered before it (the top-level
+block, the pre-dispatch `variables:`) stays on the snapshot. Known and accepted on the
+snapshot: the classification flags (`automation_resumed`, `is_restart_run`,
+`recovery_catch_up`), `base_gates`, `shading_once_guard_ok` and the unreadable-entity fallback
+of `live_force`. Tests: `TestIssue749QueuedRecoveryReadsTheLiveHelper`.
+
 **What the recovery gate restores:**
 
 - `recovered_base` — base state re-derived from the schedule/calendar (`is_evening_phase` / `is_daytime_phase`), **plus the night clause** (CCA 2026.07.13 V6): both phases compare against *today's* times, so between midnight and the opening time both are false — but the night is the previous evening continued. With `is_down_enabled` and `now` before today's opening start (time field, or `calendar_open_start` when calendar-controlled), `recovered_base` is `'cls'`. Without the clause, a closing swallowed the evening before (e.g. shading was active, so `bas` stayed `'opn'`) made a 2-am restart drive the cover **open at night**: `stale_day` drops the shading, `recovered_state` becomes `'opn'`, and the user's `auto_up_action` fires too. Gated on `is_down_enabled` (no closing schedule → do not invent one); falls back to the helper base when the calendar boundary is unknown (`calendar_open_start is none`). The boundaries are available here because the calendar-load gate matches `t_recovery`/`automation_resumed` (Bug Pattern T, third recurrence).

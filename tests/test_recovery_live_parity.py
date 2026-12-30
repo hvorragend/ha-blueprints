@@ -16,6 +16,7 @@ the shared apply-transition anchor. The Python below only assembles context and
 normalizes outcomes; the decisions come from the blueprint.
 """
 import ast
+import json
 import types
 
 import pytest
@@ -219,6 +220,11 @@ SCENARIO_DEFAULTS = dict(
 )
 
 
+HELPER_ENTITY = "input_text.cca_status"
+INVALID_STATES = ["", "unavailable", "unknown", "none", "None", "null", "query failed", []]
+SNAPSHOT_WRITE_TS = int(NOW_TS) - 600   # the helper's `t` when the run was triggered
+
+
 def _context(s: dict, trigger_id: str) -> tuple[dict, dict]:
     """Primitives plus every real projection both paths consume, rendered from the
     blueprint with the scenario's entity states."""
@@ -232,9 +238,18 @@ def _context(s: dict, trigger_id: str) -> tuple[dict, dict]:
     helper["ts"] = {"opn": s["helper_ts_open"], "cls": s["helper_ts_close"],
                     "shd": 0, "due": s["helper_ts_pending_due"],
                     "arm": s["helper_ts_pending_arm"], "man": s["helper_ts_man"]}
+    helper.update(v=6, t=SNAPSHOT_WRITE_TS, d=0)
+    # The stored helper as the recovery re-reads it when it finally executes. Equal to
+    # the trigger-time snapshot unless the scenario models a run that wrote in between.
+    live = s.get("live_helper")
+    entities[HELPER_ENTITY] = live if isinstance(live, str) else json.dumps(live or helper)
     ctx = {k: v for k, v in s.items()
-           if k not in ("brightness", "window", "helper")}
+           if k not in ("brightness", "window", "helper", "live_helper")}
+    ctx.setdefault("helper_repair", "non")
     ctx.update(
+        cover_status_helper=HELPER_ENTITY,
+        invalid_states=INVALID_STATES,
+        helper_ts_write=helper["t"],
         trigger=types.SimpleNamespace(id=trigger_id),
         default_brightness_sensor="sensor.bri",
         contact_window_opened="binary_sensor.opened",
@@ -363,10 +378,16 @@ def run_recovery(s: dict, verdicts: dict | None = None,
     runner = Runner(ctx, entities, verdicts or DEFAULT_VERDICTS)
     runner.run(_branch_body(RECOVERY))
     movement = _movement(runner.ctx, s)
+    # helper_update merges into the live helper, so that is the base of the outcome
     return {"entered": True,
             "new_base": runner.ctx["new_base"],
             "state": runner.ctx["recovered_state"],
-            "final": _resolved(runner.ctx, ctx["helper_json"], movement["moves"]),
+            "superseded": runner.ctx["recovery_superseded"],
+            "log_extra": runner.ctx["log_extra"],
+            "final": _resolved(runner.ctx,
+                               s["live_helper"] if isinstance(s.get("live_helper"), dict)
+                               else ctx["helper_json"],
+                               movement["moves"]),
             **movement}
 
 
@@ -2035,3 +2056,154 @@ class TestIssue751LiveScheduleClaim:
         claimed = run_recovery(s, trigger_id="t_close_2")
         assert claimed["final"]["bas"] == "cls" and claimed["final"]["pnd"] == "non"
         assert claimed["moves"] and claimed["target"] == 0
+
+
+class TestIssue749QueuedRecoveryReadsTheLiveHelper:
+    """`mode: queued`: helper_json is rendered when a run is TRIGGERED. A recovery
+    that waits behind another run must decide and persist on the helper as that
+    run left it, not on its own trigger-time snapshot (Bug Pattern BH)."""
+
+    WRITTEN_TS = int(NOW_TS) - 1          # the run ahead wrote one second ago
+    OLD_CLOSE_TS = int(NOW_TS) - 70000
+
+    @staticmethod
+    def _live(ts=None, **fields) -> dict:
+        helper = dict(bas="opn", shd=0, pnd="non", win="cls", frc="non", res=0, man=0)
+        helper.update(fields)
+        helper["ts"] = dict({"opn": 0, "cls": 0, "shd": 0, "due": 0, "arm": 0, "man": 0},
+                            **(ts or {}))
+        helper.update(v=6, t=TestIssue749QueuedRecoveryReadsTheLiveHelper.WRITTEN_TS,
+                      d=TestIssue749QueuedRecoveryReadsTheLiveHelper.WRITTEN_TS)
+        return helper
+
+    @staticmethod
+    def _day(**over):
+        base = dict(brightness="5000", is_opening_phase=False, is_daytime_phase=True,
+                    is_closing_phase=False, is_evening_phase=False,
+                    helper_ts_open=int(NOW_TS) - 8 * 3600)
+        base.update(over)
+        return scenario(**base)
+
+    def test_the_reported_evening_keeps_the_closing_the_run_ahead_wrote(self):
+        """#749: the closing run writes bas 'cls'; the hygiene-only recovery queued
+        behind it was triggered while the helper still said 'opn'."""
+        s = scenario(
+            helper={"bas": "opn"}, helper_ts_close=self.OLD_CLOSE_TS,
+            live_helper=self._live(bas="cls", ts={"cls": self.WRITTEN_TS}),
+            recovery_catch_up=False, current_position=0,
+        )
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is True
+        assert recovered["final"]["bas"] == "cls"
+        assert recovered["final"]["ts_cls"] == self.WRITTEN_TS
+        assert recovered["moves"] is False
+        assert "queued behind another run" in recovered["log_extra"]
+
+    def test_a_shading_the_run_ahead_started_is_not_driven_open_again(self):
+        """The snapshot still shows the start pending the execution ahead consumed.
+        Read as stale it would clear it and hand the 'held-back' opening over (#734)."""
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg"},
+            helper_ts_pending_due=int(NOW_TS) - 45,
+            helper_ts_pending_arm=int(NOW_TS) - 345,
+            live_helper=self._live(shd=1, ts={"opn": int(NOW_TS) - 8 * 3600,
+                                              "shd": self.WRITTEN_TS}),
+            recovery_catch_up=False, current_position=20,
+        )
+        recovered = run_recovery(s)
+        assert recovered["state"] == "shd"
+        assert recovered["moves"] is False
+        assert recovered["final"]["shd"] == 1
+        assert recovered["final"]["pnd"] == "non"
+
+    def test_a_catch_up_does_not_arm_the_consumed_start_pending_again(self):
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg"},
+            helper_ts_pending_due=int(NOW_TS) - 45,
+            helper_ts_pending_arm=int(NOW_TS) - 345,
+            live_helper=self._live(shd=1, ts={"opn": int(NOW_TS) - 8 * 3600,
+                                              "shd": self.WRITTEN_TS}),
+            recovery_catch_up=True, shading_start_warranted=True, current_position=20,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["shd"] == 1
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["final"]["ts_due"] == 0
+        assert recovered["moves"] is False
+
+    def test_a_pending_the_run_ahead_armed_keeps_its_due_time(self):
+        due, arm = int(NOW_TS) + 250, int(NOW_TS) - 50
+        s = self._day(
+            helper={"bas": "opn", "shd": 0, "pnd": "non"},
+            live_helper=self._live(pnd="beg", ts={"due": due, "arm": arm}),
+            recovery_catch_up=True, shading_start_warranted=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "beg"
+        assert recovered["final"]["ts_due"] == due
+        assert recovered["final"]["ts_arm"] == arm
+
+    def test_the_stale_day_claim_is_consumed_by_the_write_ahead(self):
+        """Today's shading, written by the run ahead, is not yesterday's leftover."""
+        s = self._day(
+            helper={"bas": "opn", "shd": 1}, stale_day=True,
+            live_helper=self._live(shd=1, ts={"opn": self.WRITTEN_TS,
+                                              "shd": self.WRITTEN_TS}),
+            recovery_catch_up=False, current_position=20,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["shd"] == 1
+        assert recovered["final"]["ts_opn"] == self.WRITTEN_TS
+
+    def test_an_unqueued_run_still_cleans_a_stale_day(self):
+        s = self._day(helper={"bas": "opn", "shd": 1}, stale_day=True,
+                      recovery_catch_up=False)
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is False
+        assert recovered["final"]["shd"] == 0
+        assert recovered["final"]["ts_opn"] == 0
+        assert "queued behind another run" not in recovered["log_extra"]
+
+    @pytest.mark.parametrize("live_man,live_ts_man,expected_man", [
+        (1, 5000, 0),     # the same override, still expired: cleared
+        (1, 9000, 1),     # re-stamped by the run ahead: a new intervention, kept
+        (0, 5000, 0),     # already cleared by the run ahead
+    ])
+    def test_only_the_override_that_expired_is_cleared(self, live_man, live_ts_man,
+                                                       expected_man):
+        s = self._day(
+            helper={"bas": "opn", "man": 1}, helper_ts_man=5000, override_expired=True,
+            live_helper=self._live(man=live_man, ts={"man": live_ts_man}),
+            recovery_catch_up=False,
+        )
+        assert run_recovery(s)["final"]["man"] == expected_man
+
+    def test_this_runs_own_helper_repair_is_not_a_run_ahead(self):
+        s = self._day(helper={"bas": "opn", "shd": 1}, stale_day=True,
+                      helper_repair="cleaned",
+                      live_helper=self._live(shd=1), recovery_catch_up=False)
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is False
+        assert recovered["final"]["shd"] == 0
+
+    @pytest.mark.parametrize("live", ["unavailable", '{"open":{"a":1,"t":0},"v":5}'])
+    def test_an_unreadable_live_helper_falls_back_to_the_snapshot(self, live):
+        s = scenario(helper={"bas": "opn"}, helper_ts_close=self.OLD_CLOSE_TS,
+                     live_helper=live, recovery_catch_up=False)
+        recovered = run_recovery(s)
+        assert recovered["superseded"] is False
+        assert recovered["final"]["bas"] == "opn"
+        assert recovered["final"]["ts_cls"] == self.OLD_CLOSE_TS
+
+    def test_the_re_read_precedes_every_decision_of_the_recovery(self):
+        """Structural pin: nothing in the recovery body may read a helper input
+        before the re-base step has replaced it."""
+        body = _branch_body(RECOVERY)
+        aliases = [step.get("alias") for step in body[:3]]
+        assert aliases[0] == "Recovery: re-read the status helper"
+        assert aliases[2] == "Recovery: re-base the helper inputs on the live helper"
+        rebased = set(body[2]["variables"])
+        assert {"helper_state_base", "helper_state_shade", "helper_state_pending",
+                "helper_ts_open", "helper_ts_close", "helper_ts_pending_due",
+                "helper_ts_pending_arm", "helper_state_manual", "stale_day",
+                "override_expired"} <= rebased

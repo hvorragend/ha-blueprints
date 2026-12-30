@@ -1,4 +1,4 @@
-# CCA Known Bug Patterns (A–BD, with cause and fix)
+# CCA Known Bug Patterns (A–BH, with cause and fix)
 
 The regression catalog. Most patterns are pinned by tests, but the *rules*
 derived from them apply to new code. Read the matching pattern before changing
@@ -1563,5 +1563,36 @@ Why the resume prompt was missed in the report is NOT explained by this fix.
 what the trigger's own branch would have done. "The window is short" is an assumption
 about another mechanism's promptness, not a property of the gate. Tests:
 `tests/test_recovery_live_parity.py::TestIssue751LiveScheduleClaim`.
+
+---
+
+### Bug Pattern BH: A queued recovery decides on, and writes back, its trigger-time helper (Issue #749)
+
+**Symptom:** The cover is closed, the helper says `bas: 'opn'` with the `ts.cls` of the day
+before. Two traces 90 ms apart: the closing run writes `bas: 'cls'`, then a `t_recovery` run
+(`hygiene only, no catch-up`, `will_drive: false`) writes `bas: 'opn'` back. The cover had
+reported `unavailable` for a second when the closing drive started; the source trigger's
+30 s settle ended while that drive was still running, so the recovery waited in the queue
+with variables rendered before the closing run's write.
+
+**Cause:** Bug Pattern AQ reaching the one branch its fix could not cover. `helper_update`
+re-reads the live helper, but only for keys a branch *omits* - and the recovery sets every
+key explicitly, each derived from `helper_state_*` / `helper_ts_*` (trigger-time). The same
+snapshot also fed the decisions: a start pending the run ahead had just executed still read
+as armed and past due, so `pending_is_stale` cleared it and `stale_opening_handoff` (#734)
+drove the freshly shaded cover open on a hygiene-only run; with the catch-up on,
+`recovered_pending` armed the consumed pending a second time.
+
+**Fix:** The recovery body starts by parsing the live helper (`recovery_helper`) and
+re-assigning its helper inputs from it, before the first decision. `recovery_superseded`
+retires `stale_day` and a no longer matching `override_expired`. Details and the list of
+inputs that deliberately stay on the snapshot: recovery.md, "The recovery re-reads the
+helper before it decides".
+
+**Rule:** AQ's rule has a second half. A branch that writes a field explicitly owns its
+freshness: "explicit keys win" only protects the helper when the explicit value was derived
+at execution time. A branch that restates the whole helper - the recovery is the only one -
+must read the helper where it runs, not where it was triggered. Tests:
+`tests/test_recovery_live_parity.py::TestIssue749QueuedRecoveryReadsTheLiveHelper`.
 
 ---

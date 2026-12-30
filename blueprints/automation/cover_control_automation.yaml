@@ -6193,6 +6193,40 @@ actions:
             ((automation_resumed or instance_activated or midnight_reset_missed) and
              trigger.id not in ['t_manual_position', 't_manual_tilt']) }}"
     then:
+      # helper_json is rendered when the run is triggered. A run that waited in the
+      # queue re-bases its helper inputs on the live helper here, so it neither
+      # decides on nor writes back what the run ahead of it replaced (#749).
+      - alias: "Recovery: re-read the status helper"
+        variables:
+          recovery_helper: >-
+            {% set live_state = states(cover_status_helper) if cover_status_helper != [] else 'unavailable' %}
+            {% set live_raw = live_state | from_json(default={}) if live_state not in invalid_states and live_state | regex_match("((\[[^\}]+)?\{\s*[^\}\{]{3,}?:.*\}([^\{]+\])?)") else {} %}
+            {{ live_raw if live_raw.bas is defined and live_raw.v is defined and live_raw.v == 6 else helper_json }}
+      - variables:
+          # Another run wrote the helper while this one waited (not this run's own repair)
+          recovery_superseded: >-
+            {{ helper_repair | default('non') == 'non' and
+               recovery_helper.t | default(0) | int > helper_ts_write }}
+      - alias: "Recovery: re-base the helper inputs on the live helper"
+        variables:
+          # The intervening write consumed the stale-day claim, and an override it
+          # cleared or re-stamped is no longer the one that expired
+          stale_day: "{{ stale_day and not recovery_superseded }}"
+          override_expired: >-
+            {{ override_expired and
+               (not recovery_superseded or
+                (recovery_helper.man | default(0) | int == 1 and
+                 (recovery_helper.ts | default({})).man | default(0) | int == helper_ts_man)) }}
+          helper_state_base: "{{ recovery_helper.bas | default('opn') }}"
+          helper_state_shade: "{{ recovery_helper.shd | default(0) | int == 1 }}"
+          helper_state_pending: "{{ recovery_helper.pnd | default('non') }}"
+          helper_state_window: "{{ recovery_helper.win | default('cls') }}"
+          helper_state_force: "{{ recovery_helper.frc | default('non') }}"
+          helper_state_manual: "{{ recovery_helper.man | default(0) | int == 1 }}"
+          helper_ts_open: "{{ (recovery_helper.ts | default({})).opn | default(0) | int }}"
+          helper_ts_close: "{{ (recovery_helper.ts | default({})).cls | default(0) | int }}"
+          helper_ts_pending_due: "{{ (recovery_helper.ts | default({})).due | default(0) | int }}"
+          helper_ts_pending_arm: "{{ (recovery_helper.ts | default({})).arm | default(0) | int }}"
       - variables:
           # Emulates the 23:55 reset, which did not run while the automation was off
           recovered_shade: "{{ helper_state_shade and not stale_day }}"
@@ -6522,6 +6556,7 @@ actions:
                        not (stale_opening_handoff | default(false)),
                        'hygiene only, no catch-up'),
                       (live_schedule_flip | default(false), 'live schedule event'),
+                      (recovery_superseded | default(false), 'queued behind another run, status re-read'),
                       (instance_activated, 'instance activated'),
                       (automation_resumed, 'automation resumed'),
                       (is_restart_run, 'restart'),

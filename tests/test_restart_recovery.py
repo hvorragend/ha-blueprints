@@ -24,6 +24,7 @@ All templates are extracted verbatim from the blueprint, so these tests exercise
 the real logic rather than a copy of it.
 """
 import datetime
+import json
 import pathlib
 import re
 import types
@@ -109,6 +110,7 @@ def _env(entity_states: dict | None = None, last_changed: dict | None = None,
     )
     env.filters["timestamp_custom"] = timestamp_custom
     env.filters["as_timestamp"] = env.globals["as_timestamp"]
+    env.filters["from_json"] = lambda v, default=None: json.loads(v)
     env.filters["regex_match"] = lambda v, p, ignorecase=False: re.match(p, str(v)) is not None
     env.filters["regex_search"] = lambda v, p, ignorecase=False: re.search(p, str(v)) is not None
     env.tests["match"] = lambda v, p, ignorecase=False: re.match(p, str(v)) is not None
