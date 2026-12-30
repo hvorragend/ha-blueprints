@@ -20,6 +20,8 @@ These tests turn the architectural invariants into enforceable structure:
 """
 import pathlib
 
+import pytest
+
 import yaml
 
 
@@ -871,10 +873,11 @@ class TestApplyTransitionReReadsThePositionLive:
         align_guard = align["if"][1]
         env = jinja2.Environment(undefined=jinja2.StrictUndefined)
         for guard in (move_guard, align_guard):
-            assert guard.startswith("{{ cover_in_motion | default(false) or not (")
+            assert guard.startswith("{{ cover_in_motion | default(false) or position_unconfirmed | default(false) or not (")
             at_target = dict(target_position=12, current_position=12, position_tolerance=2)
             assert env.from_string(guard).render(**at_target).strip() == "False"
             assert env.from_string(guard).render(cover_in_motion=True, **at_target).strip() == "True"
+            assert env.from_string(guard).render(position_unconfirmed=True, **at_target).strip() == "True"
 
     def test_the_live_re_read_mirrors_the_top_level_templates(self):
         variables = self._anchor()["sequence"][0]["variables"]
@@ -903,3 +906,111 @@ class TestApplyTransitionReReadsThePositionLive:
             is_cover_tilt_enabled_and_possible=False,
         ).strip()
         assert drive_required == "True"
+
+
+class TestPositionUnconfirmedAfterOwnDrive:
+    """Bug Pattern BK (#740): Force Close on and off within seconds on a
+    polled cover. The return run found "open, 100 %" - the report from before
+    the close command - and sent nothing. Within drive_time after CCA's last
+    dispatched drive the reported position confirms no target."""
+
+    NOW = 1_800_000_000
+    HELPER = "input_text.cca_status"
+
+    def _variables(self) -> dict:
+        return _load_blueprint_yaml()["actions"][0]["variables"]["apply_transition"]["sequence"][0]["variables"]
+
+    def _unconfirmed(self, helper_state, drive_time=120, helper=HELPER) -> bool:
+        import datetime
+        import json
+
+        import jinja2
+
+        def from_json(value, default=None):
+            try:
+                return json.loads(value)
+            except (TypeError, ValueError):
+                return default
+
+        def to_int(value, default=0):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return default
+
+        def to_float(value, default=0):
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env.filters.update(from_json=from_json, int=to_int, float=to_float)
+        env.globals.update(
+            states=lambda entity: helper_state if entity == self.HELPER else "unknown",
+            now=lambda: datetime.datetime.fromtimestamp(self.NOW),
+            as_timestamp=lambda value: value.timestamp(),
+        )
+        rendered = env.from_string(self._variables()["position_unconfirmed"]).render(
+            cover_status_helper=helper, drive_time=drive_time,
+            invalid_states=["unavailable", "unknown", "none", ""],
+        ).strip()
+        assert rendered in ("True", "False"), rendered
+        return rendered == "True"
+
+    def _helper(self, **fields) -> str:
+        import json
+        return json.dumps({"bas": "opn", "frc": "cls", "v": 6, "t": self.NOW, "d": 0, **fields})
+
+    def test_it_precedes_the_projection(self):
+        keys = list(self._variables())
+        assert keys.index("position_unconfirmed") < keys.index("drive_required")
+
+    def test_right_after_an_own_drive_the_position_is_unconfirmed(self):
+        assert self._unconfirmed(self._helper(d=self.NOW - 4))
+
+    def test_after_the_drive_time_the_position_counts_again(self):
+        assert not self._unconfirmed(self._helper(d=self.NOW - 121))
+        assert self._unconfirmed(self._helper(d=self.NOW - 119))
+
+    def test_a_pure_state_write_opens_no_window(self):
+        assert not self._unconfirmed(self._helper(t=self.NOW - 1, d=self.NOW - 3600))
+
+    def test_no_drive_yet(self):
+        assert not self._unconfirmed(self._helper(d=0))
+
+    def test_a_drive_time_of_zero_switches_it_off(self):
+        assert not self._unconfirmed(self._helper(d=self.NOW), drive_time=0)
+
+    @pytest.mark.parametrize("state", ["unavailable", "unknown", "", "not json", "7"])
+    def test_an_unreadable_helper_confirms_the_position(self, state):
+        assert not self._unconfirmed(state)
+
+    def test_without_a_helper(self):
+        assert not self._unconfirmed("unknown", helper=[])
+
+    def test_the_projection_drives_onto_a_position_it_cannot_confirm(self):
+        import jinja2
+
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        context = dict(
+            drive_plan={"run": True, "action_set": "up", "target": 100, "target_tilt": 101},
+            current_position=100, current_tilt_position=101, position_tolerance=3,
+            tilt_position_tolerance=5, is_cover_tilt_enabled_and_possible=False,
+        )
+        template = env.from_string(self._variables()["drive_required"])
+        assert template.render(**context).strip() == "False"
+        assert template.render(position_unconfirmed=True, **context).strip() == "True"
+        context["drive_plan"] = dict(context["drive_plan"], run=False)
+        assert template.render(position_unconfirmed=True, **context).strip() == "False"
+
+    def test_a_tilt_only_plan_ignores_it(self):
+        import jinja2
+
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        assert env.from_string(self._variables()["drive_required"]).render(
+            drive_plan={"run": True, "move": "tilt", "target_tilt": 50},
+            current_position=100, current_tilt_position=50, position_tolerance=3,
+            tilt_position_tolerance=5, is_cover_tilt_enabled_and_possible=True,
+            position_unconfirmed=True,
+        ).strip() == "False"

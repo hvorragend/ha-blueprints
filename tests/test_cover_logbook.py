@@ -375,6 +375,21 @@ class TestNothingWouldHaveMoved:
         assert self._fires(drive_plan={"run": True, "target": 100},
                            cover_in_motion=True)
 
+    def test_an_unconfirmed_position_counts_only_for_a_required_drive(self):
+        # Bug Pattern BK (#740): the command goes out, so the line is written;
+        # a suppressed drive onto the held position stays a non-event.
+        assert self._fires(drive_plan={"run": True, "target": 100},
+                           drive_required=True, position_unconfirmed=True)
+        assert not self._fires(drive_plan={"run": False, "target": 100},
+                               log_user="force function switched on",
+                               position_unconfirmed=True)
+        # A slat-only re-check that needs no movement is no event either.
+        assert not self._fires(
+            drive_plan={"run": True, "move": "tilt", "target": 100, "target_tilt": 80},
+            drive_required=False, log_user="sun shading: slat angle re-checked",
+            is_cover_tilt_enabled_and_possible=True, current_tilt_position=80,
+            position_unconfirmed=True)
+
     def test_matching_position_but_wrong_slats_still_counts_as_movement(self):
         assert self._fires(drive_plan={"run": True, "target": 100, "target_tilt": 50},
                            is_cover_tilt_enabled_and_possible=True,

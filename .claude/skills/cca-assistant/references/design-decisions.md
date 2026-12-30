@@ -66,7 +66,9 @@ Semantics: a paused run **records** its state transition (helper write, `bas`/`s
 the cover's position and tilt live and notes whether the cover is travelling — a run
 that executes after another one moved the cover must not project from its trigger-time
 snapshot, and a cover in motion reports a position nothing can be decided on, so it
-counts as away from every position target (Bug Pattern BD / #726). It then projects
+counts as away from every position target (Bug Pattern BD / #726). The same holds within
+`drive_time` after CCA's own last dispatched drive (`position_unconfirmed`, Bug Pattern BK /
+#740): a polled cover still reports the position from before that drive. It then projects
 whether position or relevant tilt differs outside tolerance. After any pre-drive delay it reads
 `states(force_pause)` and `instance_active` directly, before any user action runs,
 and compares the four force entities against the planning snapshot: a force that
