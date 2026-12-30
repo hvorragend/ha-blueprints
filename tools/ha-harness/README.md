@@ -67,7 +67,10 @@ CCA_BPS=origin/main,worktree CCA_SEEDS=$(seq -s, 1 60),$(seq -s, 1001 1030) CCA_
 every result line that was reached and how often. About 12 minutes for the 91 households
 above on four cores.
 
-- `scenarios.py` is one scripted day with every feature switched on.
+- `scenarios.py` is one scripted day with every feature switched on. It contains a hand
+  move one minute after the morning opening: the random households practically never
+  move the cover right after a CCA drive, so without it no comparison reaches the
+  counter-move detection inside the drive settle window (Bug Pattern BE).
 - `fuzz.py` builds random households from a seed: the inputs are sampled from the input
   selectors of the first blueprint in `CCA_BPS` (both versions get the same inputs), the
   timeline mixes sensor toggles, manual movements, reloads, the automation being switched
