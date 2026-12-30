@@ -3379,6 +3379,14 @@ variables:
        (trigger is defined and trigger.id | default('') == 't_instance_activated') or
        ((recovery_mode == 'outage' or instance_activated) and not is_restart_run) }}
 
+  # LIVE SCHEDULE CLAIM - Did the recovery gate claim a live opening/closing event?
+  # Such a trigger is no replay of the outage: its base flip and drive run behind
+  # the shared live gates even with the catch-up off (#751). Same id match as the
+  # live opening/closing entries.
+  live_schedule_claim:
+    opening: "{{ trigger is defined and trigger.id | default('') is match('^(t_open|t_calendar_event)') }}"
+    closing: "{{ trigger is defined and trigger.id | default('') is match('^(t_close|t_calendar_event)') }}"
+
   # SHADED STATUS - Is cover currently shaded (not pending)?
   # True when shade == 1 AND no pending start armed
   helper_state_is_shaded: "{{ helper_json.shd | default(0) | int == 1 and helper_json.pnd | default('non') != 'beg' }}"
@@ -6260,7 +6268,7 @@ actions:
         choose:
           - alias: "Recovery: catching up an opening"
             conditions:
-              - "{{ recovery_catch_up and recovered_base == 'opn' and helper_state_base != 'opn' }}"
+              - "{{ (recovery_catch_up or live_schedule_claim.opening) and recovered_base == 'opn' and helper_state_base != 'opn' }}"
               - "{{ base_gates.opening.schedule_ok }}"
               - "{{ base_gates.opening.once_ok }}"
             sequence:
@@ -6269,7 +6277,7 @@ actions:
 
           - alias: "Recovery: catching up a closing"
             conditions:
-              - "{{ recovery_catch_up and recovered_base == 'cls' and helper_state_base != 'cls' }}"
+              - "{{ (recovery_catch_up or live_schedule_claim.closing) and recovered_base == 'cls' and helper_state_base != 'cls' }}"
               - "{{ not is_evening_phase or base_gates.closing.schedule_ok }}"
               - "{{ base_gates.closing.once_ok }}"
             sequence:
@@ -6290,6 +6298,9 @@ actions:
               caught_up_closing: "{{ new_base == 'cls' and helper_state_base != 'cls' }}"
               caught_up_opening: "{{ new_base == 'opn' and helper_state_base != 'opn' }}"
           - variables:
+              # The claimed trigger was a live opening/closing event and its flip
+              # passed the live gates: this run reconciles it like a catch-up (#751)
+              live_schedule_flip: "{{ not recovery_catch_up and (caught_up_opening or caught_up_closing) }}"
               recovered_cascade_window: >-
                 {{ 'cls' if caught_up_closing and recovered_window == 'tlt' and not recovered_vent_ok else recovered_window }}
               # Priority cascade - mirrors effective_state, but on the recovered base
@@ -6323,7 +6334,7 @@ actions:
               # Shading re-evaluated from the current conditions. Arming is a catch-up (it
               # drives later); clearing a stale pending is hygiene and happens either way
               recovered_pending: >-
-                {% if not recovery_catch_up or not is_shading_enabled or (helper_state_pending != 'non' and not pending_is_stale) %}
+                {% if not (recovery_catch_up or (caught_up_opening and live_schedule_flip | default(false))) or not is_shading_enabled or (helper_state_pending != 'non' and not pending_is_stale) %}
                   non
                 {% elif not recovered_shade and shading_start_warranted and shading_once_guard_ok %}
                   beg
@@ -6507,8 +6518,10 @@ actions:
               log_extra: >-
                 {%- set ns = namespace(tags=[], notes=[]) -%}
                 {%- for flag, tag in [
-                      (not recovery_catch_up and not (stale_opening_handoff | default(false)),
+                      (not recovery_catch_up and not (live_schedule_flip | default(false)) and
+                       not (stale_opening_handoff | default(false)),
                        'hygiene only, no catch-up'),
+                      (live_schedule_flip | default(false), 'live schedule event'),
                       (instance_activated, 'instance activated'),
                       (automation_resumed, 'automation resumed'),
                       (is_restart_run, 'restart'),
@@ -6537,7 +6550,10 @@ actions:
                   {%- set ns.notes = ns.notes + [note] -%}
                 {%- endfor -%}
                 {%- set flip_note = ' (schedule says ' ~ recovered_base ~ ', a live opening/closing gate refused the flip)'
-                      if recovery_catch_up and recovered_base != new_base else '' -%}
+                      if (recovery_catch_up or
+                          (live_schedule_claim.opening and recovered_base == 'opn') or
+                          (live_schedule_claim.closing and recovered_base == 'cls')) and
+                         recovered_base != new_base else '' -%}
                 {%- set hold_notes = (', ' ~ ns.notes | join(', ')) if ns.notes else '' -%}
                 {{ 'Manual override reset reconciliation' if manual_reset_event else 'Recovery' }}
                 {%- for tag in ns.tags %} ({{ tag }}){% endfor %}:
@@ -6552,7 +6568,8 @@ actions:
               # start pending that cleared a held-back opening is exempt: that drive was
               # already decided (defer_to_shading) and the pending can no longer deliver it
               will_drive: >-
-                {{ (recovery_catch_up or stale_opening_handoff | default(false)) and
+                {{ (recovery_catch_up or live_schedule_flip | default(false) or
+                    stale_opening_handoff | default(false)) and
                    not is_paused and recovery_allowed and
                    not caught_up_closing_hold and not caught_up_opening_hold and
                    not closing_ownership_hold and not opening_ownership_hold and

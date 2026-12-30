@@ -259,6 +259,9 @@ def _context(s: dict, trigger_id: str) -> tuple[dict, dict]:
     ctx["manual_allows_event"] = Runner(ctx, entities, {}).render(
         _top_var("manual_allows_event")
     )
+    ctx["live_schedule_claim"] = Runner(ctx, entities, {}).render(
+        _top_var("live_schedule_claim")
+    )
     for name in ("window_opened_now", "window_tilted_now", "window_any_now"):
         ctx[name] = Runner(ctx, entities, {}).render(_action_var(name))
     for name in ("in_open_position", "in_close_position", "in_shading_position",
@@ -1410,7 +1413,7 @@ class TestClosedEntryStructure:
         advances, recovery_up_condition_hold withholds the drive."""
         conds = self._flip("opening")["conditions"]
         assert conds == [
-            "{{ recovery_catch_up and recovered_base == 'opn' and helper_state_base != 'opn' }}",
+            "{{ (recovery_catch_up or live_schedule_claim.opening) and recovered_base == 'opn' and helper_state_base != 'opn' }}",
             "{{ base_gates.opening.schedule_ok }}",
             "{{ base_gates.opening.once_ok }}",
         ]
@@ -1420,7 +1423,7 @@ class TestClosedEntryStructure:
         state advances, recovery_down_condition_hold withholds the drive."""
         conds = self._flip("closing")["conditions"]
         assert conds == [
-            "{{ recovery_catch_up and recovered_base == 'cls' and helper_state_base != 'cls' }}",
+            "{{ (recovery_catch_up or live_schedule_claim.closing) and recovered_base == 'cls' and helper_state_base != 'cls' }}",
             "{{ not is_evening_phase or base_gates.closing.schedule_ok }}",
             "{{ base_gates.closing.once_ok }}",
         ]
@@ -1917,3 +1920,118 @@ class TestIssue734StaleDeferredOpening:
         recovered = run_recovery(s)
         assert recovered["final"]["pnd"] == "non"
         assert recovered["moves"] is False
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Issue #751 - a live opening/closing trigger claimed by the recovery gate.
+# With the catch-up off ('never', or 'outage' on a restart) the claimed run was
+# hygiene-only and its stop: consumed the trigger: the ultimate opening time
+# fired once, into a resumed automation, and the cover stayed closed. A live
+# schedule event is not a replay of the outage - its flip and drive run behind
+# the shared live gates, whatever the catch-up setting says.
+# ════════════════════════════════════════════════════════════════════════════
+class TestIssue751LiveScheduleClaim:
+    FLIP_FIELDS = ("bas", "shd", "pnd", "man", "ts_opn", "ts_cls", "ts_due", "ts_arm")
+
+    def _late_morning(self, **over):
+        base = dict(
+            brightness="40",                # environment still refuses
+            is_opening_phase=False, is_daytime_phase=True,
+            is_closing_phase=False, is_evening_phase=False,
+            is_time_up_late=True,
+            helper={"bas": "cls"}, current_position=0,
+            recovery_catch_up=False, automation_resumed=True, is_restart_run=True,
+        )
+        base.update(over)
+        return scenario(**base)
+
+    def _evening(self, **over):
+        base = dict(
+            brightness="10", is_time_down_late=True,
+            helper={"bas": "opn"}, current_position=100,
+            recovery_catch_up=False, automation_resumed=True, is_restart_run=True,
+        )
+        base.update(over)
+        return scenario(**base)
+
+    def _assert_like_live(self, s, direction, trigger_id):
+        live = run_live(s, direction)
+        claimed = run_recovery(s, trigger_id=trigger_id)
+        assert live["entered"] and live["moves"]
+        assert claimed["moves"] and claimed["target"] == live["target"]
+        assert claimed["action_set"] == live["action_set"]
+        for field in self.FLIP_FIELDS:
+            assert claimed["final"][field] == live["final"][field], field
+        return claimed
+
+    @pytest.mark.parametrize("trigger_id,opening,closing", [
+        ("t_open_1", True, False), ("t_open_2", True, False),
+        ("t_open_5", True, False), ("t_close_2", False, True),
+        ("t_calendar_event_start", True, True),
+        ("t_recovery", False, False), ("t_automation_reloaded", False, False),
+        ("t_shading_start_pending_1", False, False), ("t_reset_timeout", False, False),
+    ])
+    def test_the_claim_matches_exactly_the_live_entry_ids(self, trigger_id, opening, closing):
+        claim = Runner({"trigger": types.SimpleNamespace(id=trigger_id)}, {}, {}).render(
+            _top_var("live_schedule_claim"))
+        assert claim == {"opening": opening, "closing": closing}
+
+    def test_the_claimed_ultimate_opening_opens_like_live(self):
+        """The exact #751 trace: t_open_2 at the late time, catch-up 'never'."""
+        claimed = self._assert_like_live(self._late_morning(), "opening", "t_open_2")
+        assert claimed["new_base"] == "opn" and claimed["target"] == 100
+
+    def test_the_claimed_ultimate_closing_closes_like_live(self):
+        claimed = self._assert_like_live(self._evening(), "closing", "t_close_2")
+        assert claimed["new_base"] == "cls" and claimed["target"] == 0
+
+    def test_a_recovery_prompt_stays_hygiene_only(self):
+        """Only a live schedule event earns the flip - the resume prompt itself
+        still honours the catch-up setting."""
+        for trigger_id in ("t_recovery", "t_automation_reloaded"):
+            run = run_recovery(self._late_morning(), trigger_id=trigger_id)
+            assert run["new_base"] == "cls" and run["moves"] is False
+
+    def test_the_live_gates_still_refuse_an_early_dark_morning(self):
+        s = self._late_morning(is_opening_phase=True, is_time_up_late=False)
+        assert run_live(s, "opening")["entered"] is False
+        claimed = run_recovery(s, trigger_id="t_open_1")
+        assert claimed["new_base"] == "cls" and claimed["moves"] is False
+
+    def test_the_claim_is_direction_bound(self):
+        """A claimed closing trigger never opens (and vice versa), even when the
+        schedule says the other base."""
+        opened = run_recovery(self._late_morning(), trigger_id="t_close_5")
+        assert opened["new_base"] == "cls" and opened["moves"] is False
+        closed = run_recovery(self._evening(), trigger_id="t_open_5")
+        assert closed["new_base"] == "opn" and closed["moves"] is False
+
+    def test_no_flip_means_no_reposition(self):
+        """With the base already current the claimed run stays hygiene-only: a
+        cover away from its target is not repositioned without the opt-in."""
+        s = self._late_morning(helper={"bas": "opn"}, current_position=40)
+        claimed = run_recovery(s, trigger_id="t_open_2")
+        assert claimed["new_base"] == "opn" and claimed["moves"] is False
+
+    def test_the_manual_ignore_option_keeps_the_flip_state_only(self):
+        s = self._late_morning(
+            helper={"bas": "cls", "man": 1},
+            override_flags=dict(SCENARIO_DEFAULTS["override_flags"], opening=True))
+        live = run_live(s, "opening")
+        claimed = run_recovery(s, trigger_id="t_open_2")
+        assert live["final"]["bas"] == claimed["final"]["bas"] == "opn"
+        assert live["moves"] is False and claimed["moves"] is False
+        assert claimed["final"]["man"] == 1
+
+    def test_a_warranted_shading_is_armed_instead_of_opening(self):
+        """Mirrors the live O-A handoff: the claimed opening defers to the pending."""
+        s = self._late_morning(shading_start_warranted=True)
+        claimed = run_recovery(s, trigger_id="t_open_2")
+        assert claimed["final"]["bas"] == "opn" and claimed["final"]["pnd"] == "beg"
+        assert claimed["moves"] is False
+
+    def test_a_claimed_closing_arms_no_shading(self):
+        s = self._evening(shading_start_warranted=True)
+        claimed = run_recovery(s, trigger_id="t_close_2")
+        assert claimed["final"]["bas"] == "cls" and claimed["final"]["pnd"] == "non"
+        assert claimed["moves"] and claimed["target"] == 0
