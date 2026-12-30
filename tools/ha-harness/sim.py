@@ -22,6 +22,13 @@ HELPER = "input_text.cca0"
 AUTOMATION = "automation.cca_0"
 POSITION_SENSOR = "sensor.cover_pos"
 
+# Simulated seconds per step. Must stay well below 60: the blueprint waits 1-2 s after
+# a cover command before it writes the helper, and the manual-detection triggers fire
+# 60 s after the last position change. With one step per minute both land in the same
+# step, the trigger reads the helper from before the write and CCA's own movement is
+# recorded as a manual change. Must divide 60.
+TICK_SECONDS = 20
+
 
 def local(day: dt.date, hhmm: str) -> dt.datetime:
     hour, minute = (int(x) for x in hhmm.split(":"))
@@ -257,12 +264,16 @@ class World:
             raise AssertionError(event)
 
     # ── time ───────────────────────────────────────────────────────────────
-    async def tick(self, seconds: int = 60) -> None:
+    async def tick(self, seconds: int = TICK_SECONDS) -> None:
         self.now += dt.timedelta(seconds=seconds)
         self.freezer.move_to(self.now)
         async_fire_time_changed(self.hass)
         await self.settle()
         self._record()
+
+    async def next_minute(self) -> None:
+        for _ in range(60 // TICK_SECONDS):
+            await self.tick()
 
     async def run_until(self, until: dt.datetime, events: dict | None = None, cloud=None) -> None:
         events = events or {}
@@ -275,7 +286,7 @@ class World:
                 if hasattr(result, "__await__"):
                     await result
             await self.settle()
-            await self.tick()
+            await self.next_minute()
 
     async def run_minutes(self, total: int, timeline: dict, clouds: list, cloud_minutes: int = 30) -> None:
         for minute in range(total):
@@ -284,7 +295,7 @@ class World:
             for event in timeline.get(minute, []):
                 await self.apply(event)
             await self.settle()
-            await self.tick()
+            await self.next_minute()
 
     # ── recording ──────────────────────────────────────────────────────────
     def _record(self) -> None:
