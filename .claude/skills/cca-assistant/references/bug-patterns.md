@@ -1434,39 +1434,50 @@ window, and the stable position never re-fires (same loss mode as AP/AX).
 variable `drive_contradicted` (next to `state_targets`) is true only for
 `t_manual_position` when **all** of these hold:
 
+- the built-in cover services are in use (`not prevent_flags.default_cover_actions`) —
+  with custom-only actions `d` is stamped, but where the user's action sends the cover
+  is unknown;
 - the trigger's `to_state` was reported **after** the dispatch write
   (`to_state.last_updated > d`) — keeps the #614 queued ordering: a manual event that
   fired before a dispatch but runs after it stays suppressed;
 - **no state write since the drive** (`helper_ts_write <= helper_ts_drive`) — the
   projected target `state_targets[effective_state].target` is then the one the drive went
-  to. A blocked transition after the drive (e.g. the closing condition refuses while the
-  cover is still arriving at the shading position) would otherwise make CCA's own arrival
-  look like a stop short of the new target;
-- and either a **counter-move** (`|to − target| − |from − target| > margin`) or a
-  **stop** (`from_state.state` is `opening`/`closing`, the live cover state is not, and
-  `|to − target| > margin`).
+  to;
+- the change is a **counter-move**: `|to − target| − |from − target| > margin`, and
+  `from` and `to` are on the same side of the target (`(from − target) · (to − target) ≥ 0`).
+  A change that crosses the target is an overshoot of CCA's own drive
+  (`closing 31 → open 25` for target 30), not a move against it.
 
 `margin = max(position_tolerance, 2)`: a fixed 2 % floor so `position_tolerance: 0` with
 KNX end-position jitter (`closed 0 → open 1`) is never a counter-move. The source-group
 dead-band / mid-travel disjuncts (Q, AX) still apply after the gate.
 
 **Deliberate scope:**
+- Counter-move only, **no stop rule**. "The cover came to rest short of the target" is
+  not distinguishable from CCA's own arrival on an actuator that lands a few percent off
+  (`closing 40 → open 33` for target 30, opening that ends at 97). `position_tolerance`
+  defaults to 0 and nobody had to set it for the settle window before, so a stop rule
+  would put those installations under Manual Override after every drive. Both field
+  reports end in a move away from the target and need no stop rule. Do not add one
+  without a margin well above end-position accuracy, or an opt-in.
 - Position only. Tilt keeps the plain window: CCA's own tilt stages move the slats away
   from the final angle and back (tilt-before-position alignment, `tilt_first` reset), so a
   counter-move rule on tilt would classify CCA's own slat travel as manual.
-- `custom_sensor` gets the counter-move rule only (a sensor has no motion state for the
-  stop rule, Bug Pattern AX residual).
 - Default on: this is a detection bug, no new input. A run that cannot prove the target
-  (any write since `d`, reports before `d`, unknown target) falls back to the old
-  suppression — the change can only add detections that contradict the drive.
+  (custom-only actions, any write since `d`, reports before `d`, unknown target) falls
+  back to the old suppression.
 
-**Residuals (accepted):** a counter-move reported before the dispatch write (the write
-follows the tilt stage / after-action) or after an unrelated helper write within the
-window (e.g. a pending re-arm) is still swallowed. A live contact/resident change whose
-handler has not written yet (≤ `contact_delay_trigger`) can shift `effective_state` for
-that run. An actuator that stops or overshoots more than `max(position_tolerance, 2)` off
-CCA's target reads as a stop — `position_tolerance` must cover the hardware's
-end-position accuracy (it already must, for `in_*_position`).
+**Residuals (accepted):**
+- A cover that is only stopped, or driven on past the target in CCA's own direction,
+  inside the window is still swallowed (no stop rule, see above).
+- A counter-move reported before the dispatch write (the write follows the tilt stage /
+  after-action) or after an unrelated helper write within the window (e.g. a pending
+  re-arm) is still swallowed.
+- A live contact/resident change whose handler has not written yet
+  (≤ `contact_delay_trigger`) can shift `effective_state` for that run.
+- A user before-/after-action that moves the cover itself while the built-in services
+  are active (e.g. a script that runs back up to turn the slats) can read as a
+  counter-move. The template cannot see what a user action does.
 
 **Rule:** A suppression window may only swallow what it is meant to explain. A change that
 contradicts the dispatched movement is evidence against "own feedback" and must not be

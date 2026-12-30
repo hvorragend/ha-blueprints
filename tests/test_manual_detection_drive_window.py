@@ -314,8 +314,8 @@ class TestHelperLengthBudget:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Bug Pattern BE: inside the drive settle window a counter-move or a stop of
-# CCA's own movement still counts as manual
+# Bug Pattern BE: inside the drive settle window a counter-move against CCA's
+# own movement still counts as manual
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -367,7 +367,7 @@ def _report(state: str, pos, at: int, source: str = "current_position_attr") -> 
 def _scenario(from_state, from_pos, to_state, to_pos, *, live="open", target_state="cls",
               tolerance=0, report_at=DRIVE_TS + 40, drive_ts=DRIVE_TS, write_ts=None,
               source="current_position_attr", trigger_id="t_manual_position",
-              now_ts=NOW_TS) -> dict:
+              now_ts=NOW_TS, custom_only=False) -> dict:
     attr = "position" if source == "position_attr" else "current_position"
     return {
         "trigger": {
@@ -390,6 +390,7 @@ def _scenario(from_state, from_pos, to_state, to_pos, *, live="open", target_sta
         "in_reset_override_position": False,
         "helper_state_manual": False,
         "invalid_states": INVALID_STATES,
+        "prevent_flags": {"default_cover_actions": custom_only},
     }
 
 
@@ -441,24 +442,37 @@ class TestCounterMoveInsideDriveWindow:
         """CCA's close stopped at 10 %, raised 12 s later: opening 10 -> open 100."""
         assert _branch_passes(_scenario("opening", 10, "open", 100))
 
-    # Stop short of the target
-
-    def test_stop_short_of_the_close_target_is_manual(self):
-        assert _branch_passes(_scenario("closing", 20, "open", 10))
-
-    def test_stop_with_state_flipping_after_the_last_report_is_manual(self):
-        """KNX: position report still 'closing', state flips to 'open' later."""
-        assert _branch_passes(_scenario("closing", 20, "closing", 10, live="open"))
-
-    def test_stop_while_opening_is_manual(self):
-        assert _branch_passes(_scenario("opening", 40, "open", 55, target_state="opn"))
-
     def test_counter_move_while_opening_is_manual(self):
         assert _branch_passes(_scenario("closing", 60, "closed", 0, target_state="opn"))
 
-    def test_continuing_past_the_shading_target_is_manual(self):
-        """Single-report cover: CCA drives to 30, the user keeps it going to 0."""
-        assert _branch_passes(_scenario("closing", 100, "closed", 0, target_state="shd"))
+    # No stop rule: coming to rest short of the target is not distinguishable
+    # from CCA's own arrival on an actuator that lands a few percent off
+
+    @pytest.mark.parametrize(
+        ("from_state", "from_pos", "to_state", "to_pos", "live", "target_state"),
+        [
+            ("closing", 40, "open", 33, "open", "shd"),     # multi-report, 3 % short
+            ("closing", 100, "open", 33, "open", "shd"),    # single report, 3 % short
+            ("opening", 60, "open", 97, "open", "opn"),     # opening ends at 97
+            ("closing", 31, "open", 25, "open", "shd"),     # 5 % overshoot
+            ("closing", 20, "open", 10, "open", "cls"),     # stopped by hand at 10 %
+            ("closing", 20, "closing", 10, "open", "cls"),  # same, state flips later (KNX)
+            ("opening", 40, "open", 55, "open", "opn"),     # stopped by hand while opening
+            ("closing", 100, "closed", 0, "closed", "shd"), # driven on past the target
+        ],
+    )
+    def test_rest_off_the_target_is_not_manual(self, from_state, from_pos, to_state, to_pos,
+                                               live, target_state):
+        assert not _branch_passes(
+            _scenario(from_state, from_pos, to_state, to_pos, live=live, target_state=target_state)
+        )
+
+    # Custom-only cover actions: the travel of the user's action is unknown
+
+    def test_custom_only_actions_keep_the_plain_window(self):
+        """A script closes fully and runs back to 10 % to turn the slats."""
+        assert not _branch_passes(_scenario("opening", 0, "open", 10, custom_only=True))
+        assert not _branch_passes(_scenario("opening", 2, "open", 98, custom_only=True))
 
     # CCA's own movement is never manual
 
@@ -485,8 +499,8 @@ class TestCounterMoveInsideDriveWindow:
         )
 
     def test_position_tolerance_widens_the_margin(self):
-        assert not _branch_passes(_scenario("closing", 20, "open", 4, tolerance=5))
-        assert _branch_passes(_scenario("closing", 20, "open", 10, tolerance=5))
+        assert not _branch_passes(_scenario("closed", 0, "open", 5, tolerance=5))
+        assert _branch_passes(_scenario("closed", 0, "open", 6, tolerance=5))
 
     # Guards that keep the old suppression
 
