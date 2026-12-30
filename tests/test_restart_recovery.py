@@ -1245,6 +1245,7 @@ def _recovery_log_context(**over) -> dict:
         helper_state_force="non", live_force="non", helper_state_shade=False,
         recovered_shade=False, helper_state_pending="non", new_pending="non",
         pending_is_stale=False, recovered_state="opn", target_position=100,
+        live_schedule_claim={"opening": False, "closing": False},
     )
     ctx.update(over)
     return ctx
@@ -1569,6 +1570,7 @@ class TestRecoveredPending:
     def _run(self, **over):
         base = dict(
             recovery_catch_up=True,
+            caught_up_opening=False,
             is_shading_enabled=True,
             helper_state_pending="non",
             pending_is_stale=False,

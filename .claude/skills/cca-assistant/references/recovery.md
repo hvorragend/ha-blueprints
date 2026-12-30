@@ -163,7 +163,13 @@ can only *prevent* a wrong one. That single rule places all three pieces:
   there *is* a trace and a helper write on a resumed run, and the first regular trigger
   within ~60 s of the resume is consumed by the gate's `stop:` (it cannot hand control
   back to the dispatch — `helper_json` and everything derived from it was rendered
-  before the write). Two corner costs of that claim, both accepted: a shading pending
+  before the write). **Exception since #751 (Bug Pattern BG): a claimed live
+  opening/closing trigger is not consumed.** `live_schedule_claim` lets its base flip
+  pass the shared `base_gates` and `live_schedule_flip` lets the run drive, with the
+  opt-in off — a live schedule event is no replay of the outage, and the "~60 s" only
+  holds while the resume prompt is prompt (in #751 it was missing for 59 minutes and
+  the claim ate the ultimate opening time). Every other claimed trigger is still
+  consumed. Two corner costs of that claim, both accepted: a shading pending
   whose `ts.due` elapses between the trigger attach and the resume fire reads as stale —
   with the opt-in on it is re-armed (execution delayed by one waiting period), with it
   off it is cleared and that shading waits for the next condition crossing. And the

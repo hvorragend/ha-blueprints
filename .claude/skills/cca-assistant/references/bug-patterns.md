@@ -1529,3 +1529,39 @@ cleanup must too. A dead pending may not be the only record of an already-author
 drive. Tests: `tests/test_recovery_live_parity.py::TestIssue734StaleDeferredOpening`.
 
 ---
+
+### Bug Pattern BG: The recovery gate claimed a live opening/closing trigger and its hygiene-only `stop:` consumed it (Issue #751)
+
+**Symptom:** With the catch-up off (`enable_recovery: never`, or `outage` on a restart
+run) a cover stays closed past **Time For Drive Up - Late**. The 08:00 trace shows
+`t_open_2` with `is_time_up_late: true` and `base_gates.opening.*` all true, ending in
+`Recovery (hygiene only, no catch-up) (automation resumed) (restart): base cls->cls`,
+`recovered_base: opn`, `will_drive: false`. The cover only opens when another opening
+trigger happens to fire later (sun elevation, 38 minutes late in the report).
+
+**Cause:** `automation_resumed` turns ANY trigger into a recovery run until the first
+helper write. The design accepted that the gate's `stop:` consumes that trigger,
+reasoning that the claim window is only the ~60 s until the resume prompt fires. In
+the field the prompt did not produce a run (all instances were re-created at 07:00:56,
+no helper write for 59 minutes), so the claim stayed armed and ate the first regular
+trigger of the day - the latching ultimate opening time. Both flip conditions and
+`will_drive` were gated on `recovery_catch_up`, so a *live* schedule event was treated
+like a replay of the outage and refused.
+
+**Fix:** `live_schedule_claim.{opening,closing}` (top-level, the same id match as the
+live opening/closing entries) joins `recovery_catch_up` in the matching flip
+condition; `live_schedule_flip` (`not recovery_catch_up and (caught_up_opening or
+caught_up_closing)`) joins it in `will_drive`, and - for an opening flip only - in
+`recovered_pending`, the mirror of the live O-A handoff. The flip still passes the
+shared `base_gates` and every recovery hold. Direction-bound (a claimed closing
+trigger never opens), flip-bound (no flip, no reposition: the run stays hygiene-only)
+and trigger-bound (`t_recovery` / `t_automation_reloaded` still honour the opt-in).
+The trace line reads `(live schedule event)` instead of `(hygiene only, no catch-up)`.
+Why the resume prompt was missed in the report is NOT explained by this fix.
+
+**Rule:** A gate that claims a trigger and then stops must either hand it back or do
+what the trigger's own branch would have done. "The window is short" is an assumption
+about another mechanism's promptness, not a property of the gate. Tests:
+`tests/test_recovery_live_parity.py::TestIssue751LiveScheduleClaim`.
+
+---
