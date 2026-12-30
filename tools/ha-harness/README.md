@@ -30,7 +30,17 @@ Python 3.14 is required by the pinned Home Assistant release.
 cd tools/ha-harness
 uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -r requirements.txt \
+  -c .venv/lib/python3.14/site-packages/homeassistant/package_constraints.txt
 ```
+
+The second install is not optional. `requirements.txt` pins only the plugin, so the first
+one resolves Home Assistant's own dependencies to their newest releases. The second
+brings them back to the versions that Home Assistant release was built against; the
+constraints file ships inside the `homeassistant` package and only exists after the first
+install. Without it every test fails during set-up - seen with `habluetooth` 10, where a
+fixture of the plugin patches a function that no longer exists
+(`AttributeError: ... 'habluetooth.util' ... does not have the attribute 'recover_adapter'`).
 
 A newer Home Assistant needs the plugin release that was built for it. Check that the two
 fit before bumping the pin: the plugin patches core internals and breaks on a mismatch.
