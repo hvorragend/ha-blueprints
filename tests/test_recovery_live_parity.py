@@ -1877,3 +1877,43 @@ class TestIssue734StaleDeferredOpening:
         assert recovered["final"]["pnd"] == "beg"
         assert recovered["final"]["ts_due"] == int(NOW_TS) + s["shading_waitingtime_start"]
         assert recovered["moves"] is False
+
+    def _stale_handoff(self, **over):
+        base = dict(
+            helper={"bas": "opn", "shd": 0, "pnd": "beg", "man": 0},
+            helper_ts_pending_due=int(NOW_TS) - 420,
+            helper_ts_pending_arm=int(NOW_TS) - 7300,
+            recovery_catch_up=False,
+            automation_resumed=True,
+            is_restart_run=True,
+            shading_start_warranted=False,
+        )
+        base.update(over)
+        return self._day(**base)
+
+    def test_no_handoff_after_the_closing_time(self):
+        # The outage also swallowed the closing. A hygiene-only run never re-derives
+        # bas, so it still reads 'opn' - the handoff must not open the cover at night.
+        s = self._stale_handoff(
+            current_position=0,
+            brightness="10",
+            is_daytime_phase=False,
+            is_closing_phase=True,
+            is_evening_phase=True,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["final"]["bas"] == "opn"
+        assert recovered["moves"] is False
+
+    def test_no_handoff_when_opening_once_per_day_forbids_it(self):
+        # Mirrors the live abort: opened today, moved by hand afterwards.
+        s = self._stale_handoff(
+            prevent_flags=dict(SCENARIO_DEFAULTS["prevent_flags"],
+                               opening_multiple_times=True),
+            helper_ts_open=int(NOW_TS) - 3 * 3600,
+            helper_ts_man=int(NOW_TS) - 2 * 3600,
+        )
+        recovered = run_recovery(s)
+        assert recovered["final"]["pnd"] == "non"
+        assert recovered["moves"] is False

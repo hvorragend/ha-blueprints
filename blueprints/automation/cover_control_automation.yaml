@@ -202,6 +202,8 @@ blueprint:
             whose switch dropped out are corrected. That never moves the cover — except when
             it clears a dead shading-start waiting period that had been holding an opening
             back: that opening is completed, because the waiting period can never run again.
+            It is only completed while an opening is still due at that moment, never after
+            the closing time.
 
 
             📖 More details in the [CCA Handbook](https://hvorragend.github.io/ha-blueprints/handbook/features#enable_recovery).
@@ -6361,11 +6363,13 @@ actions:
               # A stale start pending this run clears may be what an opening deferral
               # waited on (defer_to_shading / opening handler handoff). Its execution
               # trigger can never fire again, so reconcile the held-back open target
-              # here - even on a hygiene-only run (Bug Pattern BE, #734).
+              # here - even on a hygiene-only run, behind the opening gates of the
+              # live shading-start abort it stands in for (Bug Pattern BE, #734).
               stale_opening_handoff: >-
                 {{ pending_is_stale and helper_state_pending == 'beg' and
                    recovered_pending == 'non' and recovered_state == 'opn' and
-                   not stale_day and not lockout_blocks_shading }}
+                   not stale_day and not lockout_blocks_shading and
+                   base_gates.opening.schedule_ok and base_gates.opening.once_ok }}
               # From the shared reconciler projection, so the shading target honours the alternate depth
               target_position: "{{ state_targets[recovered_state].target | int }}"
               target_tilt_position: "{{ state_targets[recovered_state].target_tilt | int }}"

@@ -1440,17 +1440,22 @@ target) and AG/AB (a handoff must be deliverable).
 
 **Fix:** `stale_opening_handoff` (`pending_is_stale and helper_state_pending == 'beg'
 and recovered_pending == 'non' and recovered_state == 'opn' and not stale_day and
-not lockout_blocks_shading`) joins `will_drive` as an alternative to
+not lockout_blocks_shading and base_gates.opening.schedule_ok and
+base_gates.opening.once_ok`) joins `will_drive` as an alternative to
 `recovery_catch_up`: a cleared stale start pending reconciles the held-back open
 target behind every normal recovery gate (pause, force, manual override, ownership,
-the user's opening condition still apply) even on an otherwise hygiene-only run. If
+the user's opening condition still apply) even on an otherwise hygiene-only run. The
+two `base_gates.opening` terms mirror the live abort's `will_drive`: a hygiene-only
+run never re-derives `bas`, so after an outage that also swallowed the closing the
+helper still says `opn` and only `schedule_ok` keeps the handoff from opening the
+cover in the evening; `once_ok` keeps the once-per-day opening rule. If
 the stale pending is re-armed (`recovered_pending == 'beg'`, catch-up on and shading
 still warranted) or the target is not `opn`, behaviour is unchanged. The trace line
 drops the `hygiene only, no catch-up` tag and notes
 `held-back opening reconciled after stale shading pending` in that case.
 
 **Rule:** Deleting a pending must preserve any movement the pending was standing in
-for. The shading abort has done that since Bug Pattern AY; the recovery's stale-pending
+for — behind the same gates the pending's own delivery path would have applied. The shading abort has done that since Bug Pattern AY; the recovery's stale-pending
 cleanup must too. A dead pending may not be the only record of an already-authorized
 drive. Tests: `tests/test_recovery_live_parity.py::TestIssue734StaleDeferredOpening`.
 
